@@ -183,6 +183,28 @@ def spotify_dl():
         action="store_true",
         help="Copy cached songs to playlists without downloading (use with --config)",
     )
+    parser.add_argument(
+        "--match-threshold",
+        type=int,
+        default=80,
+        help="Minimum YouTube match score required before downloading.",
+    )
+    parser.add_argument(
+        "--duration-tolerance",
+        type=int,
+        default=10,
+        help="Allowed duration difference in seconds before rejecting a YouTube match.",
+    )
+    parser.add_argument(
+        "--allow-low-confidence",
+        action="store_true",
+        help="Allow review-band YouTube matches when no stronger match is found.",
+    )
+    parser.add_argument(
+        "--no-match-report",
+        action="store_true",
+        help="Disable .spotify_dl_review.jsonl output for skipped YouTube matches.",
+    )
     args = parser.parse_args()
     num_cores = os.cpu_count()
     args.multi_core = int(args.multi_core)
@@ -291,8 +313,15 @@ def spotify_dl():
         log.info("Saving songs to %s directory", directory_name)
         url_dict["songs"] = fetch_tracks(sp, item_type, item_id)
         url_data["urls"].append(url_dict.copy())
+    matching_kwargs = {
+        "match_threshold": args.match_threshold,
+        "duration_tolerance": args.duration_tolerance,
+        "allow_low_confidence": args.allow_low_confidence,
+        "write_match_report": not args.no_match_report,
+    }
+
     if args.dump_json is True:
-        dump_json(url_dict["songs"])
+        dump_json(url_dict["songs"], **matching_kwargs)
     elif args.download is True:
         file_name_f = default_filename
         if args.keep_playlist_order:
@@ -311,6 +340,7 @@ def spotify_dl():
             multi_core=args.multi_core,
             proxy=args.proxy,
             cookies_from_browser=args.cookies_from_browser,
+            **matching_kwargs,
         )
     log.info("Download completed in %.2f seconds.", time.time() - start_time)
 

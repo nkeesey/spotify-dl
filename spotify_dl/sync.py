@@ -232,6 +232,10 @@ def download_to_cache_batch(tracks, cache_dir, config, multi_core=0):
             multi_core=multi_core,
             proxy=config.get("proxy", ""),
             cookies_from_browser=config.get("cookies_from_browser"),
+            match_threshold=config.get("match_threshold", 80),
+            duration_tolerance=config.get("duration_tolerance", 10),
+            allow_low_confidence=config.get("allow_low_confidence", False),
+            write_match_report=config.get("write_match_report", True),
         )
     except Exception as e:
         log.error("Batch download error: %s", e)

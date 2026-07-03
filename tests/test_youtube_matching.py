@@ -4,12 +4,14 @@ from pathlib import Path
 from spotify_dl import youtube as yt
 from spotify_dl.youtube import (
     MATCH_ACCEPT_SCORE,
+    MATCH_MAX_DURATION_DELTA_SECONDS,
     MATCH_REVIEW_SCORE,
     REVIEW_FILENAME,
     YoutubeCandidate,
     build_youtube_search_queries,
     best_candidate_match,
     dedupe_candidates,
+    matching_options_from_kwargs,
     normalize_text,
     parse_duration_seconds,
     score_candidate,
@@ -66,6 +68,15 @@ def test_ytmusic_song_result_to_candidate_preserves_metadata():
         source_filter="songs",
         raw=result,
     )
+
+
+def test_matching_options_from_kwargs_uses_strict_defaults():
+    options = matching_options_from_kwargs({})
+
+    assert options.match_threshold == MATCH_ACCEPT_SCORE
+    assert options.duration_tolerance == MATCH_MAX_DURATION_DELTA_SECONDS
+    assert options.allow_low_confidence is False
+    assert options.write_match_report is True
 
 
 def test_ytmusic_video_result_handles_missing_album_and_optional_artists():
@@ -291,6 +302,20 @@ def test_score_candidate_accepts_exact_official_song():
     assert "duration within 2s +15" in decision.reasons
 
 
+def test_score_candidate_respects_custom_match_threshold():
+    default_decision = score_candidate(spotify_song(), youtube_candidate())
+    strict_decision = score_candidate(
+        spotify_song(),
+        youtube_candidate(),
+        matching_options_from_kwargs({"match_threshold": 120}),
+    )
+
+    assert default_decision.accepted is True
+    assert strict_decision.accepted is False
+    assert strict_decision.review is True
+    assert strict_decision.score == default_decision.score
+
+
 def test_score_candidate_hard_rejects_missing_video_id():
     decision = score_candidate(spotify_song(), youtube_candidate(videoId=None))
 
@@ -358,6 +383,19 @@ def test_score_candidate_hard_rejects_duration_mismatch_over_tolerance():
 
     assert decision.score == 0
     assert "duration mismatch: 25s" in decision.hard_reject_reasons
+
+
+def test_score_candidate_respects_custom_duration_tolerance():
+    default_decision = score_candidate(spotify_song(), youtube_candidate(duration_seconds=260))
+    tolerant_decision = score_candidate(
+        spotify_song(),
+        youtube_candidate(duration_seconds=260),
+        matching_options_from_kwargs({"duration_tolerance": 30}),
+    )
+
+    assert "duration mismatch: 25s" in default_decision.hard_reject_reasons
+    assert tolerant_decision.hard_reject_reasons == []
+    assert "duration within 30s +5" in tolerant_decision.reasons
 
 
 def test_score_candidate_hard_rejects_too_short_and_too_long_candidates():
@@ -598,6 +636,29 @@ def test_select_youtube_candidate_returns_none_for_low_confidence_and_hard_rejec
     assert hard_rejected.decisions[0].hard_reject_reasons == ["artist mismatch"]
 
 
+def test_select_youtube_candidate_can_accept_low_confidence_when_enabled():
+    fake_ym = FakeYTMusic(
+        {
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [
+                youtube_result(album=None, duration_seconds=None, videoType=None, explicit=None)
+            ],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+            ("Beyonce, JAY-Z - Deja Vu", "videos"): [],
+        }
+    )
+
+    default_selection = select_youtube_candidate(spotify_song(), fake_ym)
+    opt_in_selection = select_youtube_candidate(
+        spotify_song(),
+        FakeYTMusic(fake_ym.responses),
+        matching_options_from_kwargs({"allow_low_confidence": True}),
+    )
+
+    assert default_selection.accepted is None
+    assert opt_in_selection.accepted is not None
+    assert opt_in_selection.accepted.review is True
+
+
 class FakeYoutubeDL:
     instances = []
 
@@ -761,6 +822,31 @@ def test_find_and_download_songs_writes_no_candidates_review(monkeypatch, tmp_pa
     assert entries[0]["top_candidates"] == []
 
 
+def test_find_and_download_songs_can_suppress_match_report(monkeypatch, tmp_path, capsys):
+    FakeYoutubeDL.instances = []
+    song = spotify_song(track_url=None, num=1, tempo=None)
+    reference_file = write_reference_file(tmp_path, song)
+    fake_ym = FakeYTMusic(
+        {
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [
+                youtube_result(artists=[{"name": "Different Artist"}])
+            ],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+            ("Beyonce, JAY-Z - Deja Vu", "videos"): [],
+        }
+    )
+    kwargs = download_kwargs(tmp_path, song, reference_file)
+    kwargs["write_match_report"] = False
+    monkeypatch.setattr(yt.ytmusicapi, "YTMusic", lambda: fake_ym)
+    monkeypatch.setattr(yt.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+
+    yt.find_and_download_songs(kwargs)
+
+    output = capsys.readouterr().out
+    assert "Failed to download Deja Vu, make sure yt_dlp is up to date" in output
+    assert not (tmp_path / REVIEW_FILENAME).exists()
+
+
 def test_dump_json_uses_selector_and_skips_without_accepted_match(monkeypatch, tmp_path, capsys):
     FakeYoutubeDL.instances = []
     fake_ym = FakeYTMusic(
@@ -781,6 +867,31 @@ def test_dump_json_uses_selector_and_skips_without_accepted_match(monkeypatch, t
     assert FakeYoutubeDL.instances[0].extracted == []
     entries = read_review_entries(tmp_path)
     assert entries[0]["status"] == "no_candidates"
+
+
+def test_dump_json_passes_matching_options_to_selection(monkeypatch, tmp_path, capsys):
+    FakeYoutubeDL.instances = []
+    fake_ym = FakeYTMusic(
+        {
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [
+                youtube_result(album=None, duration_seconds=None, videoType=None, explicit=None)
+            ],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+            ("Beyonce, JAY-Z - Deja Vu", "videos"): [],
+        }
+    )
+    monkeypatch.setattr(yt.ytmusicapi, "YTMusic", lambda: fake_ym)
+    monkeypatch.setattr(yt.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.chdir(tmp_path)
+
+    yt.dump_json([spotify_song()], allow_low_confidence=True)
+
+    output = capsys.readouterr().out
+    assert '"id": "yt123"' in output
+    assert FakeYoutubeDL.instances[0].extracted == [
+        ("https://music.youtube.com/watch?v=yt123", False)
+    ]
+    assert not (tmp_path / REVIEW_FILENAME).exists()
 
 
 def test_dump_json_uses_selected_video_id(monkeypatch, tmp_path, capsys):

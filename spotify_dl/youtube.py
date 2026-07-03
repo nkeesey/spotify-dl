@@ -60,6 +60,14 @@ class CandidateSelection:
     decisions: list[MatchDecision]
 
 
+@dataclass(frozen=True)
+class MatchingOptions:
+    match_threshold: int
+    duration_tolerance: int
+    allow_low_confidence: bool
+    write_match_report: bool
+
+
 MATCH_ACCEPT_SCORE = 80
 MATCH_REVIEW_SCORE = 65
 MATCH_MAX_DURATION_DELTA_SECONDS = 10
@@ -258,7 +266,29 @@ def title_tokens_match(spotify_title, candidate_title):
     return spotify_tokens.issubset(candidate_tokens) or candidate_tokens.issubset(spotify_tokens)
 
 
-def score_candidate(song, candidate):
+def coerce_bool(value, default=False):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.lower() in {"1", "true", "t", "yes", "y", "on"}
+    return bool(value)
+
+
+def matching_options_from_kwargs(kwargs):
+    return MatchingOptions(
+        match_threshold=int(kwargs.get("match_threshold", MATCH_ACCEPT_SCORE)),
+        duration_tolerance=int(
+            kwargs.get("duration_tolerance", MATCH_MAX_DURATION_DELTA_SECONDS)
+        ),
+        allow_low_confidence=coerce_bool(kwargs.get("allow_low_confidence"), False),
+        write_match_report=coerce_bool(kwargs.get("write_match_report"), True),
+    )
+
+
+def score_candidate(song, candidate, options=None):
+    options = options or matching_options_from_kwargs({})
     song_terms = spotify_track_terms(song)
     candidate_title = normalize_text(candidate.title)
     candidate_album = normalize_text(candidate.album)
@@ -288,7 +318,7 @@ def score_candidate(song, candidate):
     if spotify_duration is not None and candidate_duration is not None:
         duration_delta = abs(spotify_duration - candidate_duration)
         if (
-            duration_delta > MATCH_MAX_DURATION_DELTA_SECONDS
+            duration_delta > options.duration_tolerance
             and not compatible_version_terms
         ):
             hard_reject_reasons.append(
@@ -296,7 +326,7 @@ def score_candidate(song, candidate):
             )
         if spotify_duration >= 120 and candidate_duration < 60:
             hard_reject_reasons.append("candidate duration under 60s")
-        if candidate_duration > 720 and duration_delta > MATCH_MAX_DURATION_DELTA_SECONDS:
+        if candidate_duration > 720 and duration_delta > options.duration_tolerance:
             hard_reject_reasons.append("candidate duration over 720s")
     elif candidate_duration is not None and candidate_duration > 720:
         hard_reject_reasons.append("candidate duration over 720s")
@@ -343,9 +373,9 @@ def score_candidate(song, candidate):
         elif duration_delta <= 5:
             score += 10
             reasons.append("duration within 5s +10")
-        elif duration_delta <= MATCH_MAX_DURATION_DELTA_SECONDS:
+        elif duration_delta <= options.duration_tolerance:
             score += 5
-            reasons.append("duration within 10s +5")
+            reasons.append(f"duration within {options.duration_tolerance}s +5")
     elif spotify_duration is not None:
         score -= 5
         reasons.append("missing candidate duration -5")
@@ -366,8 +396,8 @@ def score_candidate(song, candidate):
         score -= 8
         reasons.append("generic videos source -8")
 
-    accepted = score >= MATCH_ACCEPT_SCORE
-    review = MATCH_REVIEW_SCORE <= score < MATCH_ACCEPT_SCORE
+    accepted = score >= options.match_threshold
+    review = MATCH_REVIEW_SCORE <= score < options.match_threshold
     return MatchDecision(
         score=score,
         accepted=accepted,
@@ -378,8 +408,9 @@ def score_candidate(song, candidate):
     )
 
 
-def score_candidates(song, candidates):
-    decisions = [score_candidate(song, candidate) for candidate in candidates]
+def score_candidates(song, candidates, options=None):
+    options = options or matching_options_from_kwargs({})
+    decisions = [score_candidate(song, candidate, options) for candidate in candidates]
     return sorted(
         decisions,
         key=lambda decision: (
@@ -390,8 +421,9 @@ def score_candidates(song, candidates):
     )
 
 
-def best_candidate_match(song, candidates):
-    for decision in score_candidates(song, candidates):
+def best_candidate_match(song, candidates, options=None):
+    options = options or matching_options_from_kwargs({})
+    for decision in score_candidates(song, candidates, options):
         if decision.accepted:
             return decision
     return None
@@ -441,7 +473,8 @@ def video_fallback_query(song):
     return None
 
 
-def search_youtube_candidates(song, ym):
+def search_youtube_candidates(song, ym, options=None):
+    options = options or matching_options_from_kwargs({})
     candidates = []
     for query in build_youtube_search_queries(song):
         log.debug("Searching YouTube Music for %s with filter=%s", query.query, query.source_filter)
@@ -452,7 +485,7 @@ def search_youtube_candidates(song, ym):
         )
 
     candidates = dedupe_candidates(candidates)
-    if best_candidate_match(song, candidates) is not None:
+    if best_candidate_match(song, candidates, options) is not None:
         return candidates
 
     fallback = video_fallback_query(song)
@@ -472,10 +505,13 @@ def search_youtube_candidates(song, ym):
     return dedupe_candidates(candidates)
 
 
-def select_youtube_candidate(song, ym):
-    candidates = search_youtube_candidates(song, ym)
-    decisions = score_candidates(song, candidates)
+def select_youtube_candidate(song, ym, options=None):
+    options = options or matching_options_from_kwargs({})
+    candidates = search_youtube_candidates(song, ym, options)
+    decisions = score_candidates(song, candidates, options)
     accepted = next((decision for decision in decisions if decision.accepted), None)
+    if accepted is None and options.allow_low_confidence:
+        accepted = next((decision for decision in decisions if decision.review), None)
     if accepted is not None:
         log.info(
             "Selected YouTube candidate for %s - %s: %s score=%s reasons=%s",
@@ -692,21 +728,23 @@ def playlist_num_filename(**kwargs):
     return f"{kwargs['track_num']} - {default_filename(**kwargs)}"
 
 
-def dump_json(songs):
+def dump_json(songs, **kwargs):
     """
     Outputs the JSON response of ydl.extract_info to stdout
     :param songs: the songs for which the JSON should be output
     """
+    options = matching_options_from_kwargs(kwargs)
     for song in songs:
         ydl_opts = {"quiet": True}
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             try:
                 with ytmusicapi.YTMusic() as ym:
-                    selection = select_youtube_candidate(song, ym)
+                    selection = select_youtube_candidate(song, ym, options)
                     if selection.accepted is None:
                         log_unaccepted_match(song, selection)
-                        write_match_review(os.getcwd(), song, selection)
+                        if options.write_match_report:
+                            write_match_review(os.getcwd(), song, selection)
                         print(
                             f"Failed to download {song.get('name')}, make sure yt_dlp is up to date"
                         )
@@ -820,6 +858,7 @@ def find_and_download_songs(kwargs):
     :param kwargs: dictionary of key value arguments to be used in download
     """
     sponsorblock_postprocessor = []
+    options = matching_options_from_kwargs(kwargs)
     reference_file = kwargs["reference_file"]
     files = {}
     with open(reference_file, "r", encoding="utf-8") as file:
@@ -880,10 +919,11 @@ def find_and_download_songs(kwargs):
 
             with ytmusicapi.YTMusic() as ym:
                 song = kwargs["track_db"][i]
-                selection = select_youtube_candidate(song, ym)
+                selection = select_youtube_candidate(song, ym, options)
                 if selection.accepted is None:
                     log_unaccepted_match(song, selection)
-                    write_match_review(save_path, song, selection)
+                    if options.write_match_report:
+                        write_match_review(save_path, song, selection)
                     print(f"Failed to download {name}, make sure yt_dlp is up to date")
                     continue
                 video_id = selection.accepted.candidate.video_id
