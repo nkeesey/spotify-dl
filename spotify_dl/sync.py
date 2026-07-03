@@ -188,6 +188,8 @@ def cache_manifest_entry(track, filename, match_result=None):
                 "verified": match_result.get("verified", False),
                 "verified_at": match_result.get("verified_at"),
                 "verification_provider": match_result.get("verification_provider"),
+                "verification_score": match_result.get("verification_score"),
+                "verification_reasons": match_result.get("verification_reasons", []),
             }
         )
     return entry
@@ -264,6 +266,9 @@ def download_to_cache_batch(tracks, cache_dir, config, multi_core=0):
             duration_tolerance=config.get("duration_tolerance", 10),
             allow_low_confidence=config.get("allow_low_confidence", False),
             write_match_report=config.get("write_match_report", True),
+            verify_audio=config.get("verify_audio", False),
+            acoustid_api_key=config.get("acoustid_api_key"),
+            fpcalc_path=config.get("fpcalc_path"),
         )
     except Exception as e:
         log.error("Batch download error: %s", e)

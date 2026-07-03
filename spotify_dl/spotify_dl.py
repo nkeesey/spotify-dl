@@ -205,6 +205,23 @@ def spotify_dl():
         action="store_true",
         help="Disable .spotify_dl_review.jsonl output for skipped YouTube matches.",
     )
+    parser.add_argument(
+        "--verify-audio",
+        action="store_true",
+        help="Verify downloaded MP3 audio with AcoustID before saving accepted matches.",
+    )
+    parser.add_argument(
+        "--acoustid-api-key",
+        type=str,
+        default=None,
+        help="AcoustID API key for --verify-audio. Falls back to ACOUSTID_API_KEY.",
+    )
+    parser.add_argument(
+        "--fpcalc-path",
+        type=str,
+        default=None,
+        help="Path to fpcalc for --verify-audio. Falls back to FPCALC or fpcalc on PATH.",
+    )
     args = parser.parse_args()
     num_cores = os.cpu_count()
     args.multi_core = int(args.multi_core)
@@ -318,6 +335,9 @@ def spotify_dl():
         "duration_tolerance": args.duration_tolerance,
         "allow_low_confidence": args.allow_low_confidence,
         "write_match_report": not args.no_match_report,
+        "verify_audio": args.verify_audio,
+        "acoustid_api_key": args.acoustid_api_key,
+        "fpcalc_path": args.fpcalc_path,
     }
 
     if args.dump_json is True:

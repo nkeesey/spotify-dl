@@ -1,7 +1,10 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from spotify_dl import youtube as yt
+from spotify_dl import verification
 from spotify_dl.youtube import (
     MATCH_ACCEPT_SCORE,
     MATCH_MAX_DURATION_DELTA_SECONDS,
@@ -23,6 +26,7 @@ from spotify_dl.youtube import (
     spotify_track_terms,
     ytmusic_result_to_candidate,
 )
+from spotify_dl.verification import VerificationOptions, VerificationResult
 
 
 def read_review_entries(output_dir):
@@ -691,6 +695,13 @@ class FakeYoutubeDL:
         return {"id": url.rsplit("=", 1)[-1]}
 
 
+class FakeCreatingYoutubeDL(FakeYoutubeDL):
+    def download(self, urls):
+        super().download(urls)
+        output = Path(self.opts["outtmpl"].replace("%(ext)s", "mp3"))
+        output.write_text("audio", encoding="utf-8")
+
+
 def download_kwargs(tmp_path, song, reference_file):
     return {
         "reference_file": str(reference_file),
@@ -713,6 +724,127 @@ def write_reference_file(tmp_path, song):
         encoding="utf-8",
     )
     return reference_file
+
+
+def acoustid_response(score=0.97, title="Deja Vu", artist="Beyonce"):
+    return {
+        "status": "ok",
+        "results": [
+            {
+                "score": score,
+                "recordings": [
+                    {"title": title, "artists": [{"name": artist}]}
+                ],
+            }
+        ],
+    }
+
+
+def test_acoustid_verification_accepts_matching_recording():
+    result = verification.evaluate_acoustid_response(
+        spotify_song(), acoustid_response()
+    )
+
+    assert result.verified is True
+    assert result.provider == "acoustid"
+    assert result.score == 0.97
+    assert "recording title match" in result.reasons
+    assert result.error is None
+
+
+def test_acoustid_verification_rejects_wrong_artist_or_title():
+    wrong_artist = verification.evaluate_acoustid_response(
+        spotify_song(), acoustid_response(artist="Different Artist")
+    )
+    wrong_title = verification.evaluate_acoustid_response(
+        spotify_song(), acoustid_response(title="Different Song")
+    )
+
+    assert wrong_artist.verified is False
+    assert "recording artist mismatch" in wrong_artist.reasons
+    assert wrong_title.verified is False
+    assert "recording title mismatch" in wrong_title.reasons
+
+
+def test_acoustid_verification_rejects_low_score_and_empty_results():
+    low_score = verification.evaluate_acoustid_response(
+        spotify_song(), acoustid_response(score=0.5)
+    )
+    empty = verification.evaluate_acoustid_response(
+        spotify_song(), {"status": "ok", "results": []}
+    )
+
+    assert low_score.verified is False
+    assert "acoustid score below 0.8" in low_score.reasons
+    assert empty.verified is False
+    assert empty.error == "acoustid returned no results"
+
+
+def test_verify_audio_file_parses_fpcalc_json_and_acoustid_response(monkeypatch, tmp_path):
+    audio_file = tmp_path / "song.mp3"
+    audio_file.write_text("audio", encoding="utf-8")
+    options = VerificationOptions(True, "api-key", "fpcalc")
+
+    class FakeCompleted:
+        returncode = 0
+        stdout = '{"duration": 235.2, "fingerprint": "abc"}'
+        stderr = ""
+
+    monkeypatch.setattr(verification, "resolve_fpcalc", lambda _path: "/usr/bin/fpcalc")
+    monkeypatch.setattr(verification.subprocess, "run", lambda *_args, **_kwargs: FakeCompleted())
+    monkeypatch.setattr(
+        verification,
+        "lookup_acoustid",
+        lambda fingerprint, duration, api_key: acoustid_response(),
+    )
+
+    result = verification.verify_audio_file(spotify_song(), audio_file, options)
+
+    assert result.verified is True
+    assert result.provider == "acoustid"
+
+
+def test_verify_audio_file_reports_missing_dependencies_only_when_enabled(tmp_path):
+    audio_file = tmp_path / "song.mp3"
+    audio_file.write_text("audio", encoding="utf-8")
+
+    disabled = verification.verify_audio_file(
+        spotify_song(), audio_file, VerificationOptions(False, None, "missing-fpcalc")
+    )
+    missing_key = verification.verify_audio_file(
+        spotify_song(), audio_file, VerificationOptions(True, None, "missing-fpcalc")
+    )
+    missing_fpcalc = verification.verify_audio_file(
+        spotify_song(), audio_file, VerificationOptions(True, "api-key", "missing-fpcalc")
+    )
+
+    assert disabled.error == "verification disabled"
+    assert missing_key.error == "missing acoustid api key"
+    assert missing_fpcalc.error == "fpcalc not found"
+
+
+def test_verify_audio_file_handles_acoustid_lookup_errors(monkeypatch, tmp_path):
+    audio_file = tmp_path / "song.mp3"
+    audio_file.write_text("audio", encoding="utf-8")
+    options = VerificationOptions(True, "api-key", "fpcalc")
+
+    class FakeCompleted:
+        returncode = 0
+        stdout = '{"duration": 235, "fingerprint": "abc"}'
+        stderr = ""
+
+    monkeypatch.setattr(verification, "resolve_fpcalc", lambda _path: "/usr/bin/fpcalc")
+    monkeypatch.setattr(verification.subprocess, "run", lambda *_args, **_kwargs: FakeCompleted())
+    monkeypatch.setattr(
+        verification,
+        "lookup_acoustid",
+        lambda *_args: (_ for _ in ()).throw(TimeoutError("slow")),
+    )
+
+    result = verification.verify_audio_file(spotify_song(), audio_file, options)
+
+    assert result.verified is False
+    assert result.error.startswith("acoustid lookup failed:")
 
 
 def test_find_and_download_songs_uses_selected_video_id(monkeypatch, tmp_path):
@@ -754,6 +886,183 @@ def test_find_and_download_songs_uses_selected_video_id(monkeypatch, tmp_path):
     assert results[0]["verified"] is False
     assert results[0]["verified_at"] is None
     assert results[0]["verification_provider"] is None
+
+
+def test_find_and_download_songs_verifies_accepted_match(monkeypatch, tmp_path):
+    FakeYoutubeDL.instances = []
+    song = spotify_song(
+        spotify_id="spotify-track-id",
+        isrc="USSM19902989",
+        track_url=None,
+        num=1,
+        tempo=None,
+    )
+    reference_file = write_reference_file(tmp_path, song)
+    fake_ym = FakeYTMusic(
+        {
+            ("USSM19902989", "songs"): [youtube_result(videoId="accepted")],
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+        }
+    )
+    kwargs = download_kwargs(tmp_path, song, reference_file)
+    kwargs.update(
+        {
+            "skip_mp3": False,
+            "verify_audio": True,
+            "acoustid_api_key": "api-key",
+        }
+    )
+    monkeypatch.setattr(yt.ytmusicapi, "YTMusic", lambda: fake_ym)
+    monkeypatch.setattr(yt.yt_dlp, "YoutubeDL", FakeCreatingYoutubeDL)
+    monkeypatch.setattr(yt, "set_tags", lambda *_args: None)
+    monkeypatch.setattr(
+        yt,
+        "verify_audio_file",
+        lambda *_args: VerificationResult(
+            True,
+            "acoustid",
+            0.97,
+            ["recording title match", "recording artist match"],
+            None,
+            {},
+        ),
+    )
+
+    yt.find_and_download_songs(kwargs)
+
+    assert FakeYoutubeDL.instances[0].downloaded == [
+        ["https://music.youtube.com/watch?v=accepted"]
+    ]
+    assert (tmp_path / "Beyonce, JAY-Z - Deja Vu.mp3").exists()
+    results = read_match_result_entries(tmp_path)
+    assert results[0]["youtube_id"] == "accepted"
+    assert results[0]["verified"] is True
+    assert results[0]["verified_at"].endswith("Z")
+    assert results[0]["verification_provider"] == "acoustid"
+    assert results[0]["verification_score"] == 0.97
+    assert "recording title match" in results[0]["verification_reasons"]
+    assert not list(tmp_path.glob("*.spotify_dl_verify_*"))
+
+
+def test_find_and_download_songs_retries_after_verification_failure(monkeypatch, tmp_path):
+    FakeYoutubeDL.instances = []
+    song = spotify_song(track_url=None, num=1, tempo=None)
+    reference_file = write_reference_file(tmp_path, song)
+    fake_ym = FakeYTMusic(
+        {
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [
+                youtube_result(videoId="bad"),
+                youtube_result(videoId="good"),
+            ],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+        }
+    )
+    kwargs = download_kwargs(tmp_path, song, reference_file)
+    kwargs.update(
+        {
+            "skip_mp3": False,
+            "verify_audio": True,
+            "acoustid_api_key": "api-key",
+        }
+    )
+
+    def fake_verify(_song, file_path, _options):
+        if "bad" in str(file_path):
+            return VerificationResult(
+                False,
+                "acoustid",
+                0.97,
+                ["recording artist mismatch"],
+                "no matching acoustid recording",
+                {},
+            )
+        return VerificationResult(
+            True,
+            "acoustid",
+            0.98,
+            ["recording title match"],
+            None,
+            {},
+        )
+
+    monkeypatch.setattr(yt.ytmusicapi, "YTMusic", lambda: fake_ym)
+    monkeypatch.setattr(yt.yt_dlp, "YoutubeDL", FakeCreatingYoutubeDL)
+    monkeypatch.setattr(yt, "set_tags", lambda *_args: None)
+    monkeypatch.setattr(yt, "verify_audio_file", fake_verify)
+
+    yt.find_and_download_songs(kwargs)
+
+    assert [instance.downloaded[0][0].rsplit("=", 1)[-1] for instance in FakeYoutubeDL.instances] == [
+        "bad",
+        "good",
+    ]
+    results = read_match_result_entries(tmp_path)
+    assert results[0]["youtube_id"] == "good"
+    assert results[0]["verified"] is True
+    assert not (tmp_path / "Beyonce, JAY-Z - Deja Vu.spotify_dl_verify_0_bad.mp3").exists()
+
+
+def test_find_and_download_songs_reviews_all_verification_failures(monkeypatch, tmp_path, capsys):
+    FakeYoutubeDL.instances = []
+    song = spotify_song(track_url=None, num=1, tempo=None)
+    reference_file = write_reference_file(tmp_path, song)
+    fake_ym = FakeYTMusic(
+        {
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [
+                youtube_result(videoId="bad"),
+                youtube_result(videoId="worse"),
+            ],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+        }
+    )
+    kwargs = download_kwargs(tmp_path, song, reference_file)
+    kwargs.update(
+        {
+            "skip_mp3": False,
+            "verify_audio": True,
+            "acoustid_api_key": "api-key",
+        }
+    )
+    monkeypatch.setattr(yt.ytmusicapi, "YTMusic", lambda: fake_ym)
+    monkeypatch.setattr(yt.yt_dlp, "YoutubeDL", FakeCreatingYoutubeDL)
+    monkeypatch.setattr(yt, "set_tags", lambda *_args: None)
+    monkeypatch.setattr(
+        yt,
+        "verify_audio_file",
+        lambda *_args: VerificationResult(
+            False,
+            "acoustid",
+            0.4,
+            ["acoustid score below 0.8"],
+            "no matching acoustid recording",
+            {},
+        ),
+    )
+
+    yt.find_and_download_songs(kwargs)
+
+    output = capsys.readouterr().out
+    assert "Failed to download Deja Vu, make sure yt_dlp is up to date" in output
+    assert not (tmp_path / "Beyonce, JAY-Z - Deja Vu.mp3").exists()
+    assert not (tmp_path / MATCH_RESULTS_FILENAME).exists()
+    entries = read_review_entries(tmp_path)
+    assert entries[0]["status"] == "verification_failed"
+    assert [failure["youtube_id"] for failure in entries[0]["verification_failures"]] == [
+        "bad",
+        "worse",
+    ]
+
+
+def test_download_songs_rejects_verify_audio_with_skip_mp3(tmp_path):
+    with pytest.raises(ValueError, match="--verify-audio requires MP3 conversion"):
+        yt.download_songs(
+            songs={"urls": []},
+            output_dir=str(tmp_path),
+            skip_mp3=True,
+            verify_audio=True,
+            multi_core=0,
+        )
 
 
 def test_find_and_download_songs_skips_rejected_match(monkeypatch, tmp_path, capsys):

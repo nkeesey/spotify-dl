@@ -21,6 +21,10 @@ from mutagen.mp3 import MP3
 from spotify_dl.scaffold import log
 from spotify_dl.utils import sanitize
 from spotify_dl.constants import DOWNLOAD_LIST
+from spotify_dl.verification import (
+    verification_options_from_kwargs,
+    verify_audio_file,
+)
 
 
 @dataclass(frozen=True)
@@ -601,8 +605,8 @@ def review_queries(decisions):
     return queries
 
 
-def review_entry_for_selection(song, selection, status):
-    return {
+def review_entry_for_selection(song, selection, status, verification_failures=None):
+    entry = {
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "status": status,
         "spotify": {
@@ -621,6 +625,9 @@ def review_entry_for_selection(song, selection, status):
             for decision in selection.decisions[:5]
         ],
     }
+    if verification_failures:
+        entry["verification_failures"] = verification_failures
+    return entry
 
 
 def append_review_entry(output_dir, entry):
@@ -630,15 +637,15 @@ def append_review_entry(output_dir, entry):
         review_file.write(json.dumps(entry, sort_keys=True) + "\n")
 
 
-def write_match_review(output_dir, song, selection):
-    status = match_failure_status(selection)
-    entry = review_entry_for_selection(song, selection, status)
+def write_match_review(output_dir, song, selection, status=None, verification_failures=None):
+    status = status or match_failure_status(selection)
+    entry = review_entry_for_selection(song, selection, status, verification_failures)
     append_review_entry(output_dir, entry)
     return entry
 
 
-def match_result_entry(song, decision, filename):
-    return {
+def match_result_entry(song, decision, filename, verification_result=None):
+    entry = {
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "spotify_id": song.get("spotify_id"),
         "filename": filename,
@@ -651,6 +658,19 @@ def match_result_entry(song, decision, filename):
         "verified_at": None,
         "verification_provider": None,
     }
+    if verification_result and verification_result.verified:
+        entry.update(
+            {
+                "verified": True,
+                "verified_at": datetime.now(timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z"),
+                "verification_provider": verification_result.provider,
+                "verification_score": verification_result.score,
+                "verification_reasons": verification_result.reasons,
+            }
+        )
+    return entry
 
 
 def append_match_result(output_dir, entry):
@@ -756,6 +776,96 @@ def cleanup_webm_after_download(file_path):
                 log.debug("Cleaned up source file: %s", path.basename(f))
             except OSError:
                 pass
+
+
+def cleanup_download_artifacts(file_path):
+    for file_name in globlib.glob(f"{file_path}.*"):
+        try:
+            os.remove(file_name)
+        except OSError:
+            pass
+
+
+def downloadable_match_decisions(selection, options):
+    decisions = []
+    seen = set()
+    for decision in [selection.accepted] + selection.decisions:
+        if decision is None or not decision.candidate.video_id:
+            continue
+        if decision.hard_reject_reasons:
+            continue
+        if not decision.accepted and not (options.allow_low_confidence and decision.review):
+            continue
+        video_id = decision.candidate.video_id
+        if video_id in seen:
+            continue
+        seen.add(video_id)
+        decisions.append(decision)
+    return decisions
+
+
+def youtube_dl_options(kwargs, outtmpl, sponsorblock_postprocessor, name, artist, album):
+    ydl_opts = {
+        "proxy": kwargs.get("proxy"),
+        "default_search": "ytsearch",
+        "format": "bestaudio/best",
+        "outtmpl": outtmpl,
+        "postprocessors": sponsorblock_postprocessor.copy(),
+        "noplaylist": True,
+        "no_color": False,
+        "postprocessor_args": [
+            "-metadata",
+            "title=" + name,
+            "-metadata",
+            "artist=" + artist,
+            "-metadata",
+            "album=" + album,
+        ],
+    }
+    if kwargs.get("cookies_from_browser"):
+        ydl_opts["cookiesfrombrowser"] = (kwargs["cookies_from_browser"],)
+    if not kwargs["skip_mp3"]:
+        ydl_opts["postprocessors"].append(
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }
+        )
+    return ydl_opts
+
+
+def download_match_decision(
+    decision,
+    file_path,
+    kwargs,
+    sponsorblock_postprocessor,
+    name,
+    artist,
+    album,
+):
+    video_id = decision.candidate.video_id
+    outtmpl = f"{file_path}.%(ext)s"
+    ydl_opts = youtube_dl_options(
+        kwargs, outtmpl, sponsorblock_postprocessor, name, artist, album
+    )
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        try:
+            ydl.download([f"https://music.youtube.com/watch?v={video_id}"])
+        except Exception as e:  # skipcq: PYL-W0703
+            log.debug(e)
+            return False
+    return True
+
+
+def verification_failure_dict(decision, result):
+    return {
+        "youtube_id": decision.candidate.video_id,
+        "score": decision.score,
+        "verification_score": result.score,
+        "verification_reasons": result.reasons,
+        "verification_error": result.error,
+    }
 
 
 def default_filename(**kwargs):
@@ -901,6 +1011,7 @@ def find_and_download_songs(kwargs):
     """
     sponsorblock_postprocessor = []
     options = matching_options_from_kwargs(kwargs)
+    verification_options = verification_options_from_kwargs(kwargs)
     reference_file = kwargs["reference_file"]
     files = {}
     with open(reference_file, "r", encoding="utf-8") as file:
@@ -962,48 +1073,102 @@ def find_and_download_songs(kwargs):
             with ytmusicapi.YTMusic() as ym:
                 song = kwargs["track_db"][i]
                 selection = select_youtube_candidate(song, ym, options)
-                if selection.accepted is None:
+                download_decisions = downloadable_match_decisions(selection, options)
+                if not download_decisions:
                     log_unaccepted_match(song, selection)
                     if options.write_match_report:
                         write_match_review(save_path, song, selection)
                     print(f"Failed to download {name}, make sure yt_dlp is up to date")
                     continue
-                video_id = selection.accepted.candidate.video_id
 
-            outtmpl = f"{file_path}.%(ext)s"
-            ydl_opts = {
-                "proxy": kwargs.get("proxy"),
-                "default_search": "ytsearch",
-                "format": "bestaudio/best",
-                "outtmpl": outtmpl,
-                "postprocessors": sponsorblock_postprocessor.copy(),
-                "noplaylist": True,
-                "no_color": False,
-                "postprocessor_args": [
-                    "-metadata",
-                    "title=" + name,
-                    "-metadata",
-                    "artist=" + artist,
-                    "-metadata",
-                    "album=" + album,
-                ],
-            }
-            if kwargs.get("cookies_from_browser"):
-                ydl_opts["cookiesfrombrowser"] = (kwargs["cookies_from_browser"],)
-            if not kwargs["skip_mp3"]:
-                mp3_postprocess_opts = {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192",
-                }
-                ydl_opts["postprocessors"].append(mp3_postprocess_opts.copy())
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                try:
-                    ydl.download([f"https://music.youtube.com/watch?v={video_id}"])
-                except Exception as e:  # skipcq: PYL-W0703
-                    log.debug(e)
+            if verification_options.verify_audio:
+                verified_downloaded = False
+                verification_failures = []
+                for decision_index, decision in enumerate(download_decisions):
+                    staging_path = (
+                        f"{file_path}.spotify_dl_verify_{decision_index}_"
+                        f"{decision.candidate.video_id}"
+                    )
+                    cleanup_download_artifacts(staging_path)
+                    if not download_match_decision(
+                        decision,
+                        staging_path,
+                        kwargs,
+                        sponsorblock_postprocessor,
+                        name,
+                        artist,
+                        album,
+                    ):
+                        print(f"Failed to download {name}, make sure yt_dlp is up to date")
+                        cleanup_download_artifacts(staging_path)
+                        continue
+
+                    staging_mp3_path = f"{staging_path}.mp3"
+                    if not path.exists(staging_mp3_path):
+                        if recover_orphan_webm(staging_path):
+                            print(f"Recovered {file_name}.mp3 via manual conversion")
+                        else:
+                            log.warning("Download may have failed for: %s", name)
+                            cleanup_download_artifacts(staging_path)
+                            continue
+
+                    verification_result = verify_audio_file(
+                        song, staging_mp3_path, verification_options
+                    )
+                    if verification_result.verified:
+                        cleanup_webm_after_download(staging_path)
+                        os.replace(staging_mp3_path, mp3file_path)
+                        cleanup_download_artifacts(staging_path)
+                        set_tags(temp, mp3file_path, kwargs)
+                        append_match_result(
+                            save_path,
+                            match_result_entry(
+                                song,
+                                decision,
+                                f"{file_name}.mp3",
+                                verification_result,
+                            ),
+                        )
+                        verified_downloaded = True
+                        break
+
+                    log.warning(
+                        "Verification failed for %s - %s (%s): %s",
+                        artist,
+                        name,
+                        decision.candidate.video_id,
+                        verification_result.error or "; ".join(verification_result.reasons),
+                    )
+                    verification_failures.append(
+                        verification_failure_dict(decision, verification_result)
+                    )
+                    cleanup_download_artifacts(staging_path)
+
+                if not verified_downloaded:
+                    if options.write_match_report:
+                        write_match_review(
+                            save_path,
+                            song,
+                            selection,
+                            status="verification_failed",
+                            verification_failures=verification_failures,
+                        )
                     print(f"Failed to download {name}, make sure yt_dlp is up to date")
                     continue
+
+                continue
+
+            if not download_match_decision(
+                selection.accepted,
+                file_path,
+                kwargs,
+                sponsorblock_postprocessor,
+                name,
+                artist,
+                album,
+            ):
+                print(f"Failed to download {name}, make sure yt_dlp is up to date")
+                continue
 
             if not kwargs["skip_mp3"]:
                 # If MP3 doesn't exist but WebM does, try manual conversion
@@ -1099,6 +1264,15 @@ def download_songs(**kwargs):
     Downloads songs from the YouTube URL passed to either current directory or download_directory, as it is passed.  [made small typo change]
     :param kwargs: keyword arguments to be passed on between functions when downloading
     """
+    verification_options = verification_options_from_kwargs(kwargs)
+    if verification_options.verify_audio:
+        if kwargs["skip_mp3"]:
+            raise ValueError("--verify-audio requires MP3 conversion; disable --skip_mp3")
+        if kwargs["multi_core"] > 1:
+            log.warning(
+                "Audio verification is enabled; forcing single-core downloads to respect AcoustID limits."
+            )
+            kwargs["multi_core"] = 0
     for url in kwargs["songs"]["urls"]:
         log.debug("Downloading to %s", url["save_path"])
     # machine-readable marker consumed by the web UI progress parser (web.py)

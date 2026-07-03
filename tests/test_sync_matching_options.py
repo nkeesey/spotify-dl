@@ -27,6 +27,8 @@ def test_cache_manifest_entry_includes_match_metadata():
             "verified": False,
             "verified_at": None,
             "verification_provider": None,
+            "verification_score": 0.97,
+            "verification_reasons": ["recording title match"],
         },
     )
 
@@ -38,6 +40,8 @@ def test_cache_manifest_entry_includes_match_metadata():
     assert entry["verified"] is False
     assert entry["verified_at"] is None
     assert entry["verification_provider"] is None
+    assert entry["verification_score"] == 0.97
+    assert entry["verification_reasons"] == ["recording title match"]
 
 
 def test_cache_manifest_entry_without_match_metadata_keeps_spotify_fields():
@@ -150,6 +154,9 @@ def test_download_to_cache_batch_passes_matching_config(monkeypatch, tmp_path):
             "duration_tolerance": 20,
             "allow_low_confidence": True,
             "write_match_report": False,
+            "verify_audio": True,
+            "acoustid_api_key": "api-key",
+            "fpcalc_path": "/usr/local/bin/fpcalc",
         },
     )
 
@@ -158,6 +165,9 @@ def test_download_to_cache_batch_passes_matching_config(monkeypatch, tmp_path):
     assert calls[0]["duration_tolerance"] == 20
     assert calls[0]["allow_low_confidence"] is True
     assert calls[0]["write_match_report"] is False
+    assert calls[0]["verify_audio"] is True
+    assert calls[0]["acoustid_api_key"] == "api-key"
+    assert calls[0]["fpcalc_path"] == "/usr/local/bin/fpcalc"
 
 
 def test_download_to_cache_batch_uses_strict_matching_defaults(monkeypatch, tmp_path):
@@ -171,3 +181,6 @@ def test_download_to_cache_batch_uses_strict_matching_defaults(monkeypatch, tmp_
     assert calls[0]["duration_tolerance"] == 10
     assert calls[0]["allow_low_confidence"] is False
     assert calls[0]["write_match_report"] is True
+    assert calls[0]["verify_audio"] is False
+    assert calls[0]["acoustid_api_key"] is None
+    assert calls[0]["fpcalc_path"] is None
