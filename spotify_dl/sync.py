@@ -17,7 +17,7 @@ from spotify_dl.constants import MANIFEST_FILENAME
 from spotify_dl.scaffold import log, get_tokens
 from spotify_dl.spotify import fetch_tracks, parse_spotify_url, get_item_name
 from spotify_dl.utils import sanitize
-from spotify_dl.youtube import download_songs, default_filename
+from spotify_dl.youtube import download_songs, default_filename, load_match_results
 
 
 def load_config(config_path):
@@ -163,6 +163,34 @@ def save_manifest(output_dir, manifest):
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
         raise
+
+
+def cache_manifest_entry(track, filename, match_result=None):
+    entry = {
+        "name": track["name"],
+        "artist": track["artist"],
+        "filename": filename,
+        "downloaded_at": datetime.now().isoformat(),
+        "isrc": track.get("isrc"),
+        "duration_ms": track.get("duration_ms"),
+        "verified": False,
+        "verified_at": None,
+        "verification_provider": None,
+    }
+    if match_result:
+        entry.update(
+            {
+                "youtube_id": match_result.get("youtube_id"),
+                "match_score": match_result.get("match_score"),
+                "match_reasons": match_result.get("match_reasons", []),
+                "isrc": match_result.get("isrc"),
+                "duration_ms": match_result.get("duration_ms"),
+                "verified": match_result.get("verified", False),
+                "verified_at": match_result.get("verified_at"),
+                "verification_provider": match_result.get("verification_provider"),
+            }
+        )
+    return entry
 
 
 def generate_filename(track, max_bytes=200):
@@ -489,16 +517,14 @@ def run_sync(config_path, dry_run=False, limit=0, limit_playlists=0, multi_core=
 
         # Download this batch
         downloaded = download_to_cache_batch(batch, cache_dir, config, multi_core)
+        match_results = load_match_results(cache_dir)
 
         # Update manifest and copy to playlists for this batch
         for sid, filename in downloaded.items():
             track = next(t for s, t in batch if s == sid)
-            manifest["cache"][sid] = {
-                "name": track["name"],
-                "artist": track["artist"],
-                "filename": filename,
-                "downloaded_at": datetime.now().isoformat(),
-            }
+            manifest["cache"][sid] = cache_manifest_entry(
+                track, filename, match_results.get(sid)
+            )
 
             # Copy to all playlists that need this song
             src = cache_dir / filename

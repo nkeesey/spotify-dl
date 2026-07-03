@@ -6,6 +6,7 @@ from spotify_dl.youtube import (
     MATCH_ACCEPT_SCORE,
     MATCH_MAX_DURATION_DELTA_SECONDS,
     MATCH_REVIEW_SCORE,
+    MATCH_RESULTS_FILENAME,
     REVIEW_FILENAME,
     YoutubeCandidate,
     build_youtube_search_queries,
@@ -29,6 +30,14 @@ def read_review_entries(output_dir):
     return [
         json.loads(line)
         for line in review_path.read_text(encoding="utf-8").splitlines()
+    ]
+
+
+def read_match_result_entries(output_dir):
+    result_path = Path(output_dir) / MATCH_RESULTS_FILENAME
+    return [
+        json.loads(line)
+        for line in result_path.read_text(encoding="utf-8").splitlines()
     ]
 
 
@@ -708,7 +717,13 @@ def write_reference_file(tmp_path, song):
 
 def test_find_and_download_songs_uses_selected_video_id(monkeypatch, tmp_path):
     FakeYoutubeDL.instances = []
-    song = spotify_song(isrc="USSM19902989", track_url=None, num=1, tempo=None)
+    song = spotify_song(
+        spotify_id="spotify-track-id",
+        isrc="USSM19902989",
+        track_url=None,
+        num=1,
+        tempo=None,
+    )
     reference_file = write_reference_file(tmp_path, song)
     fake_ym = FakeYTMusic(
         {
@@ -726,6 +741,19 @@ def test_find_and_download_songs_uses_selected_video_id(monkeypatch, tmp_path):
         ["https://music.youtube.com/watch?v=accepted"]
     ]
     assert not (tmp_path / REVIEW_FILENAME).exists()
+    results = read_match_result_entries(tmp_path)
+    assert len(results) == 1
+    assert results[0]["timestamp"].endswith("Z")
+    assert results[0]["spotify_id"] == "spotify-track-id"
+    assert results[0]["filename"] == "Beyonce, JAY-Z - Deja Vu.mp3"
+    assert results[0]["youtube_id"] == "accepted"
+    assert results[0]["match_score"] >= MATCH_ACCEPT_SCORE
+    assert "exact title match +35" in results[0]["match_reasons"]
+    assert results[0]["isrc"] == "USSM19902989"
+    assert results[0]["duration_ms"] == 235000
+    assert results[0]["verified"] is False
+    assert results[0]["verified_at"] is None
+    assert results[0]["verification_provider"] is None
 
 
 def test_find_and_download_songs_skips_rejected_match(monkeypatch, tmp_path, capsys):
@@ -769,6 +797,7 @@ def test_find_and_download_songs_skips_rejected_match(monkeypatch, tmp_path, cap
     ]
     assert entry["top_candidates"][0]["hard_reject_reasons"] == ["artist mismatch"]
     assert entry["top_candidates"][0]["candidate"]["video_id"] == "yt123"
+    assert not (tmp_path / MATCH_RESULTS_FILENAME).exists()
 
 
 def test_find_and_download_songs_writes_low_confidence_review(monkeypatch, tmp_path, capsys):

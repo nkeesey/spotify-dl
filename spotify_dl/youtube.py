@@ -72,6 +72,7 @@ MATCH_ACCEPT_SCORE = 80
 MATCH_REVIEW_SCORE = 65
 MATCH_MAX_DURATION_DELTA_SECONDS = 10
 REVIEW_FILENAME = ".spotify_dl_review.jsonl"
+MATCH_RESULTS_FILENAME = ".spotify_dl_match_results.jsonl"
 
 STRICT_VERSION_TERMS = {"cover", "karaoke", "tribute", "sped up", "slowed", "nightcore"}
 VERSION_TERMS = STRICT_VERSION_TERMS | {
@@ -636,6 +637,47 @@ def write_match_review(output_dir, song, selection):
     return entry
 
 
+def match_result_entry(song, decision, filename):
+    return {
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "spotify_id": song.get("spotify_id"),
+        "filename": filename,
+        "youtube_id": decision.candidate.video_id,
+        "match_score": decision.score,
+        "match_reasons": decision.reasons,
+        "isrc": song.get("isrc"),
+        "duration_ms": song.get("duration_ms"),
+        "verified": False,
+        "verified_at": None,
+        "verification_provider": None,
+    }
+
+
+def append_match_result(output_dir, entry):
+    os.makedirs(output_dir, exist_ok=True)
+    result_path = path.join(output_dir, MATCH_RESULTS_FILENAME)
+    with open(result_path, "a", encoding="utf-8") as result_file:
+        result_file.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+def load_match_results(output_dir):
+    result_path = path.join(output_dir, MATCH_RESULTS_FILENAME)
+    if not path.exists(result_path):
+        return {}
+
+    results = {}
+    with open(result_path, "r", encoding="utf-8") as result_file:
+        for line in result_file:
+            line = line.strip()
+            if not line:
+                continue
+            entry = json.loads(line)
+            spotify_id = entry.get("spotify_id")
+            if spotify_id:
+                results[spotify_id] = entry
+    return results
+
+
 def convert_webm_to_mp3(webm_path, mp3_path):
     """
     Convert a WebM file to MP3 using ffmpeg.
@@ -961,6 +1003,7 @@ def find_and_download_songs(kwargs):
                 except Exception as e:  # skipcq: PYL-W0703
                     log.debug(e)
                     print(f"Failed to download {name}, make sure yt_dlp is up to date")
+                    continue
 
             if not kwargs["skip_mp3"]:
                 # If MP3 doesn't exist but WebM does, try manual conversion
@@ -974,6 +1017,11 @@ def find_and_download_songs(kwargs):
                 # Clean up any leftover source files
                 cleanup_webm_after_download(file_path)
                 set_tags(temp, mp3file_path, kwargs)
+            song = kwargs["track_db"][i]
+            append_match_result(
+                save_path,
+                match_result_entry(song, selection.accepted, f"{file_name}.mp3"),
+            )
         if kwargs["remove_trailing_tracks"] == "y":
             for save_path in files:
                 for f in os.listdir(save_path):
