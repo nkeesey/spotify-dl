@@ -161,7 +161,7 @@ def test_progress_names_failed_track():
     assert p["total"] == 3 and p["done"] == 1
     assert p["failed"] == 2                       # 3 total - 1 done
     assert "The Beatles - Yesterday" in p["failed_tracks"]
-    assert "Obscure Artist - B-side" in p["failed_tracks"]
+    assert "Obscure Artist - B-side" in p["unmatched"]
 
 
 def test_progress_dedupes_and_counts_unnamed():

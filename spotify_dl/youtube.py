@@ -18,8 +18,14 @@ from mutagen.easyid3 import EasyID3
 from mutagen.id3 import APIC, ID3
 from mutagen.mp3 import MP3
 from spotify_dl.scaffold import log
-from spotify_dl.utils import sanitize, get_closest_match
+from spotify_dl.utils import sanitize
 from spotify_dl.constants import DOWNLOAD_LIST
+
+
+@dataclass(frozen=True)
+class YoutubeSearchQuery:
+    query: str
+    source_filter: str
 
 
 @dataclass(frozen=True)
@@ -45,6 +51,12 @@ class MatchDecision:
     reasons: list[str]
     hard_reject_reasons: list[str]
     candidate: YoutubeCandidate
+
+
+@dataclass(frozen=True)
+class CandidateSelection:
+    accepted: MatchDecision | None
+    decisions: list[MatchDecision]
 
 
 MATCH_ACCEPT_SCORE = 80
@@ -383,6 +395,124 @@ def best_candidate_match(song, candidates):
     return None
 
 
+def clean_youtube_query(value):
+    return str(value or "").replace(":", "").replace('"', "").strip()
+
+
+def build_youtube_search_queries(song):
+    queries = []
+
+    isrc = clean_youtube_query(song.get("isrc"))
+    if isrc:
+        queries.append(YoutubeSearchQuery(isrc, "songs"))
+
+    artist = clean_youtube_query(song.get("artist"))
+    title = clean_youtube_query(song.get("name"))
+    album = clean_youtube_query(song.get("album"))
+
+    if artist and title:
+        queries.append(YoutubeSearchQuery(f"{artist} - {title}", "songs"))
+    elif title:
+        queries.append(YoutubeSearchQuery(title, "songs"))
+
+    if artist and title and album:
+        queries.append(YoutubeSearchQuery(f"{artist} {title} {album}", "songs"))
+
+    deduped = []
+    seen = set()
+    for query in queries:
+        key = (query.query, query.source_filter)
+        if key not in seen:
+            deduped.append(query)
+            seen.add(key)
+    return deduped
+
+
+def video_fallback_query(song):
+    queries = build_youtube_search_queries(song)
+    isrc = clean_youtube_query(song.get("isrc"))
+    for query in queries:
+        if query.query != isrc:
+            return YoutubeSearchQuery(query.query, "videos")
+    if queries:
+        return YoutubeSearchQuery(queries[-1].query, "videos")
+    return None
+
+
+def search_youtube_candidates(song, ym):
+    candidates = []
+    for query in build_youtube_search_queries(song):
+        log.debug("Searching YouTube Music for %s with filter=%s", query.query, query.source_filter)
+        search_results = ym.search(query.query, filter=query.source_filter) or []
+        candidates.extend(
+            ytmusic_result_to_candidate(result, query.query, query.source_filter)
+            for result in search_results
+        )
+
+    candidates = dedupe_candidates(candidates)
+    if best_candidate_match(song, candidates) is not None:
+        return candidates
+
+    fallback = video_fallback_query(song)
+    if fallback is None:
+        return candidates
+
+    log.warning(
+        "No accepted YouTube Music song match for %s - %s, retrying videos.",
+        song.get("artist"),
+        song.get("name"),
+    )
+    search_results = ym.search(fallback.query, filter=fallback.source_filter) or []
+    candidates.extend(
+        ytmusic_result_to_candidate(result, fallback.query, fallback.source_filter)
+        for result in search_results
+    )
+    return dedupe_candidates(candidates)
+
+
+def select_youtube_candidate(song, ym):
+    candidates = search_youtube_candidates(song, ym)
+    decisions = score_candidates(song, candidates)
+    accepted = next((decision for decision in decisions if decision.accepted), None)
+    if accepted is not None:
+        log.info(
+            "Selected YouTube candidate for %s - %s: %s score=%s reasons=%s",
+            song.get("artist"),
+            song.get("name"),
+            accepted.candidate.video_id,
+            accepted.score,
+            "; ".join(accepted.reasons),
+        )
+    return CandidateSelection(accepted=accepted, decisions=decisions)
+
+
+def describe_match_decision(decision):
+    candidate = decision.candidate
+    artists = ", ".join(candidate.artists) if candidate.artists else "unknown artist"
+    reasons = decision.hard_reject_reasons or decision.reasons or ["no scoring reasons"]
+    return (
+        f"{artists} - {candidate.title} "
+        f"({candidate.video_id or 'no video id'}) "
+        f"score={decision.score}; {'; '.join(reasons)}"
+    )
+
+
+def log_unaccepted_match(song, selection):
+    if selection.decisions:
+        log.warning(
+            "Skipping %s - %s: no accepted YouTube match. Top candidate: %s",
+            song.get("artist"),
+            song.get("name"),
+            describe_match_decision(selection.decisions[0]),
+        )
+    else:
+        log.error(
+            "Skipping %s - %s: no YouTube Music candidates found.",
+            song.get("artist"),
+            song.get("name"),
+        )
+
+
 def convert_webm_to_mp3(webm_path, mp3_path):
     """
     Convert a WebM file to MP3 using ffmpeg.
@@ -481,37 +611,21 @@ def dump_json(songs):
     :param songs: the songs for which the JSON should be output
     """
     for song in songs:
-        query = f"{song.get('artist')} - {song.get('name')}".replace(
-            ":", ""
-        ).replace('"', "")
-
         ydl_opts = {"quiet": True}
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             try:
-                ytJson = {}
                 with ytmusicapi.YTMusic() as ym:
-                    # Reduce results to array of titles and video IDs
-                    search_results = ym.search(query, filter="songs")
-                    if len(search_results) == 0:
-                        log.warning("No song results found for %s, retrying.", query)
-                        search_results = ym.search(query, filter="videos")
-                        if len(search_results) == 0:
-                            log.error("No search results found for %s, skipping.", query)
-                            continue
-                    filtered_results = [
-                        (f"{d['artists'][0]['name']} - {d['title']}".replace(":", "").replace('"', ""), d["videoId"])
-                        for d in search_results
-                        if 'artists' in d and len(d['artists']) > 0
-                    ]
-                    if len(filtered_results) == 0:
-                        log.error("No valid search results with artists found for %s, skipping.", query)
+                    selection = select_youtube_candidate(song, ym)
+                    if selection.accepted is None:
+                        log_unaccepted_match(song, selection)
+                        print(
+                            f"Failed to download {song.get('name')}, make sure yt_dlp is up to date"
+                        )
                         continue
-                    result_titles, result_ids = zip(*filtered_results)
-                    # Get ID of closest matching result by finding index in titles list
-                    videoId = result_ids[result_titles.index(get_closest_match(result_titles, query))]
 
-                    ytJson = ydl.extract_info(f"https://music.youtube.com/watch?v={videoId}", False)
+                    video_id = selection.accepted.candidate.video_id
+                    ytJson = ydl.extract_info(f"https://music.youtube.com/watch?v={video_id}", False)
                 print(json.dumps([ytJson]))  # insert into array so that the format stays the same
             except Exception as e:  # skipcq: PYL-W0703
                 log.debug(e)
@@ -677,25 +791,13 @@ def find_and_download_songs(kwargs):
                 continue
 
             with ytmusicapi.YTMusic() as ym:
-                # Reduce search results to array of titles and video IDs
-                search_results = ym.search(query, filter="songs")
-                if len(search_results) == 0:
-                    log.warning("No song results found for %s, retrying.", query)
-                    search_results = ym.search(query, filter="videos")
-                    if len(search_results) == 0:
-                        log.error("No search results found for %s, skipping.", query)
-                        continue
-                filtered_results = [
-                    (f"{d['artists'][0]['name']} - {d['title']}".replace(":", "").replace('"', ""), d["videoId"])
-                    for d in search_results
-                    if 'artists' in d and len(d['artists']) > 0
-                ]
-                if len(filtered_results) == 0:
-                    log.error("No valid search results with artists found for %s, skipping.", query)
+                song = kwargs["track_db"][i]
+                selection = select_youtube_candidate(song, ym)
+                if selection.accepted is None:
+                    log_unaccepted_match(song, selection)
+                    print(f"Failed to download {name}, make sure yt_dlp is up to date")
                     continue
-                result_titles, result_ids = zip(*filtered_results)
-                # Get ID of closest matching result by finding index in titles list
-                video_id = result_ids[result_titles.index(get_closest_match(result_titles, query))]
+                video_id = selection.accepted.candidate.video_id
 
             outtmpl = f"{file_path}.%(ext)s"
             ydl_opts = {

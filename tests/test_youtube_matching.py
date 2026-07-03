@@ -1,13 +1,19 @@
+from pathlib import Path
+
+from spotify_dl import youtube as yt
 from spotify_dl.youtube import (
     MATCH_ACCEPT_SCORE,
     MATCH_REVIEW_SCORE,
     YoutubeCandidate,
+    build_youtube_search_queries,
     best_candidate_match,
     dedupe_candidates,
     normalize_text,
     parse_duration_seconds,
     score_candidate,
     score_candidates,
+    search_youtube_candidates,
+    select_youtube_candidate,
     split_artists,
     spotify_track_terms,
     ytmusic_result_to_candidate,
@@ -224,6 +230,37 @@ def youtube_candidate(**overrides):
     return ytmusic_result_to_candidate(result, query, source_filter)
 
 
+def youtube_result(**overrides):
+    result = {
+        "videoId": "yt123",
+        "title": "Deja Vu",
+        "artists": [{"name": "Beyonce"}, {"name": "JAY-Z"}],
+        "album": {"name": "B'Day"},
+        "duration_seconds": 235,
+        "explicit": False,
+        "resultType": "song",
+        "videoType": "MUSIC_VIDEO_TYPE_ATV",
+    }
+    result.update(overrides)
+    return result
+
+
+class FakeYTMusic:
+    def __init__(self, responses):
+        self.responses = responses
+        self.calls = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def search(self, query, filter=None):
+        self.calls.append((query, filter))
+        return self.responses.get((query, filter), [])
+
+
 def test_score_candidate_accepts_exact_official_song():
     decision = score_candidate(spotify_song(), youtube_candidate())
 
@@ -412,3 +449,262 @@ def test_best_candidate_match_returns_none_without_accepted_candidate():
     )
 
     assert best_candidate_match(spotify_song(), [hard_rejected, low_score]) is None
+
+
+def test_build_youtube_search_queries_uses_isrc_first():
+    queries = build_youtube_search_queries(spotify_song(isrc="USSM19902989"))
+
+    assert [(query.query, query.source_filter) for query in queries] == [
+        ("USSM19902989", "songs"),
+        ("Beyonce, JAY-Z - Deja Vu", "songs"),
+        ("Beyonce, JAY-Z Deja Vu B'Day", "songs"),
+    ]
+
+
+def test_build_youtube_search_queries_skips_missing_isrc():
+    queries = build_youtube_search_queries(spotify_song(isrc=None))
+
+    assert [(query.query, query.source_filter) for query in queries] == [
+        ("Beyonce, JAY-Z - Deja Vu", "songs"),
+        ("Beyonce, JAY-Z Deja Vu B'Day", "songs"),
+    ]
+
+
+def test_search_youtube_candidates_runs_song_queries_in_order_and_dedupes():
+    song = spotify_song(isrc="USSM19902989")
+    fake_ym = FakeYTMusic(
+        {
+            ("USSM19902989", "songs"): [youtube_result(videoId="dupe")],
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [youtube_result(videoId="dupe")],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [youtube_result(videoId="album")],
+        }
+    )
+
+    candidates = search_youtube_candidates(song, fake_ym)
+
+    assert fake_ym.calls == [
+        ("USSM19902989", "songs"),
+        ("Beyonce, JAY-Z - Deja Vu", "songs"),
+        ("Beyonce, JAY-Z Deja Vu B'Day", "songs"),
+    ]
+    assert [candidate.video_id for candidate in candidates] == ["dupe", "album"]
+    assert candidates[0].source_query == "USSM19902989"
+
+
+def test_search_youtube_candidates_does_not_call_videos_when_song_is_accepted():
+    fake_ym = FakeYTMusic(
+        {
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [youtube_result()],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+            ("Beyonce, JAY-Z - Deja Vu", "videos"): [
+                youtube_result(videoId="video", resultType="video")
+            ],
+        }
+    )
+
+    selection = select_youtube_candidate(spotify_song(), fake_ym)
+
+    assert selection.accepted is not None
+    assert selection.accepted.candidate.video_id == "yt123"
+    assert ("Beyonce, JAY-Z - Deja Vu", "videos") not in fake_ym.calls
+
+
+def test_search_youtube_candidates_calls_videos_when_songs_are_empty():
+    fake_ym = FakeYTMusic(
+        {
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+            ("Beyonce, JAY-Z - Deja Vu", "videos"): [
+                youtube_result(videoId="video", resultType="song")
+            ],
+        }
+    )
+
+    candidates = search_youtube_candidates(spotify_song(), fake_ym)
+
+    assert fake_ym.calls == [
+        ("Beyonce, JAY-Z - Deja Vu", "songs"),
+        ("Beyonce, JAY-Z Deja Vu B'Day", "songs"),
+        ("Beyonce, JAY-Z - Deja Vu", "videos"),
+    ]
+    assert candidates[-1].video_id == "video"
+    assert candidates[-1].source_filter == "videos"
+
+
+def test_search_youtube_candidates_calls_videos_when_song_scores_below_acceptance():
+    fake_ym = FakeYTMusic(
+        {
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [
+                youtube_result(album=None, duration_seconds=None, videoType=None, explicit=None)
+            ],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+            ("Beyonce, JAY-Z - Deja Vu", "videos"): [
+                youtube_result(videoId="video", resultType="song")
+            ],
+        }
+    )
+
+    selection = select_youtube_candidate(spotify_song(), fake_ym)
+
+    assert ("Beyonce, JAY-Z - Deja Vu", "videos") in fake_ym.calls
+    assert selection.accepted is not None
+    assert selection.accepted.candidate.video_id == "video"
+
+
+def test_select_youtube_candidate_returns_none_for_low_confidence_and_hard_rejects():
+    low_confidence_ym = FakeYTMusic(
+        {
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [
+                youtube_result(album=None, duration_seconds=None, videoType=None, explicit=None)
+            ],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+            ("Beyonce, JAY-Z - Deja Vu", "videos"): [],
+        }
+    )
+    hard_rejected_ym = FakeYTMusic(
+        {
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [
+                youtube_result(artists=[{"name": "Different Artist"}])
+            ],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+            ("Beyonce, JAY-Z - Deja Vu", "videos"): [],
+        }
+    )
+
+    low_confidence = select_youtube_candidate(spotify_song(), low_confidence_ym)
+    hard_rejected = select_youtube_candidate(spotify_song(), hard_rejected_ym)
+
+    assert low_confidence.accepted is None
+    assert low_confidence.decisions[0].review is True
+    assert hard_rejected.accepted is None
+    assert hard_rejected.decisions[0].hard_reject_reasons == ["artist mismatch"]
+
+
+class FakeYoutubeDL:
+    instances = []
+
+    def __init__(self, opts):
+        self.opts = opts
+        self.downloaded = []
+        self.extracted = []
+        FakeYoutubeDL.instances.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def download(self, urls):
+        self.downloaded.append(urls)
+
+    def extract_info(self, url, download):
+        self.extracted.append((url, download))
+        return {"id": url.rsplit("=", 1)[-1]}
+
+
+def download_kwargs(tmp_path, song, reference_file):
+    return {
+        "reference_file": str(reference_file),
+        "track_db": [{**song, "save_path": tmp_path}],
+        "use_sponsorblock": "no",
+        "file_name_f": yt.default_filename,
+        "no_overwrites": False,
+        "skip_mp3": True,
+        "remove_trailing_tracks": False,
+        "proxy": "",
+        "cookies_from_browser": None,
+    }
+
+
+def write_reference_file(tmp_path, song):
+    reference_file = tmp_path / "download_list.log"
+    reference_file.write_text(
+        f"{song['name']};{song['artist']};{song.get('track_url')};"
+        f"{song.get('num', 1)};{song['album']};{song.get('tempo')};0\n",
+        encoding="utf-8",
+    )
+    return reference_file
+
+
+def test_find_and_download_songs_uses_selected_video_id(monkeypatch, tmp_path):
+    FakeYoutubeDL.instances = []
+    song = spotify_song(isrc="USSM19902989", track_url=None, num=1, tempo=None)
+    reference_file = write_reference_file(tmp_path, song)
+    fake_ym = FakeYTMusic(
+        {
+            ("USSM19902989", "songs"): [youtube_result(videoId="accepted")],
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+        }
+    )
+    monkeypatch.setattr(yt.ytmusicapi, "YTMusic", lambda: fake_ym)
+    monkeypatch.setattr(yt.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+
+    yt.find_and_download_songs(download_kwargs(tmp_path, song, reference_file))
+
+    assert FakeYoutubeDL.instances[0].downloaded == [
+        ["https://music.youtube.com/watch?v=accepted"]
+    ]
+
+
+def test_find_and_download_songs_skips_rejected_match(monkeypatch, tmp_path, capsys):
+    FakeYoutubeDL.instances = []
+    song = spotify_song(track_url=None, num=1, tempo=None)
+    reference_file = write_reference_file(tmp_path, song)
+    fake_ym = FakeYTMusic(
+        {
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [
+                youtube_result(artists=[{"name": "Different Artist"}])
+            ],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+            ("Beyonce, JAY-Z - Deja Vu", "videos"): [],
+        }
+    )
+    monkeypatch.setattr(yt.ytmusicapi, "YTMusic", lambda: fake_ym)
+    monkeypatch.setattr(yt.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+
+    yt.find_and_download_songs(download_kwargs(tmp_path, song, reference_file))
+
+    output = capsys.readouterr().out
+    assert "Failed to download Deja Vu, make sure yt_dlp is up to date" in output
+    assert FakeYoutubeDL.instances == []
+
+
+def test_dump_json_uses_selector_and_skips_without_accepted_match(monkeypatch, capsys):
+    FakeYoutubeDL.instances = []
+    fake_ym = FakeYTMusic(
+        {
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+            ("Beyonce, JAY-Z - Deja Vu", "videos"): [],
+        }
+    )
+    monkeypatch.setattr(yt.ytmusicapi, "YTMusic", lambda: fake_ym)
+    monkeypatch.setattr(yt.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+
+    yt.dump_json([spotify_song()])
+
+    output = capsys.readouterr().out
+    assert "Failed to download Deja Vu, make sure yt_dlp is up to date" in output
+    assert FakeYoutubeDL.instances[0].extracted == []
+
+
+def test_dump_json_uses_selected_video_id(monkeypatch, capsys):
+    FakeYoutubeDL.instances = []
+    fake_ym = FakeYTMusic(
+        {
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [youtube_result(videoId="accepted")],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+        }
+    )
+    monkeypatch.setattr(yt.ytmusicapi, "YTMusic", lambda: fake_ym)
+    monkeypatch.setattr(yt.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+
+    yt.dump_json([spotify_song()])
+
+    output = capsys.readouterr().out
+    assert '"id": "accepted"' in output
+    assert FakeYoutubeDL.instances[0].extracted == [
+        ("https://music.youtube.com/watch?v=accepted", False)
+    ]

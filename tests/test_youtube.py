@@ -9,14 +9,16 @@ import pytest
 
 from spotify_dl import youtube as yt
 
-# Skip YouTube download tests in CI - downloads are rate limited/blocked
-skip_in_ci = pytest.mark.skipif(
-    os.environ.get("CI") == "true",
-    reason="YouTube downloads are unreliable in CI"
+# Live YouTube downloads are rate limited, metadata-dependent, and now gated by
+# strict matching. The deterministic download-path behavior is covered in
+# tests/test_youtube_matching.py; these remain opt-in smoke tests.
+skip_live_youtube = pytest.mark.skipif(
+    os.environ.get("RUN_YOUTUBE_LIVE") != "true",
+    reason="Live YouTube downloads are opt-in; set RUN_YOUTUBE_LIVE=true to run"
 )
 
 
-@skip_in_ci
+@skip_live_youtube
 def test_download_one_false_skip():
 
     songs = {
@@ -74,7 +76,7 @@ def test_download_one_false_skip():
     )
 
 
-@skip_in_ci
+@skip_live_youtube
 def test_download_one_true_skip():
     songs = {
         "urls": [
@@ -113,7 +115,7 @@ def test_download_one_true_skip():
     )
 
 
-@skip_in_ci
+@skip_live_youtube
 def test_download_cover_none():
     songs = {
         "urls": [
