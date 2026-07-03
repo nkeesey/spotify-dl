@@ -6,6 +6,7 @@ import multiprocessing
 import subprocess
 import glob as globlib
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import re
 import unicodedata
 
@@ -62,6 +63,7 @@ class CandidateSelection:
 MATCH_ACCEPT_SCORE = 80
 MATCH_REVIEW_SCORE = 65
 MATCH_MAX_DURATION_DELTA_SECONDS = 10
+REVIEW_FILENAME = ".spotify_dl_review.jsonl"
 
 STRICT_VERSION_TERMS = {"cover", "karaoke", "tribute", "sped up", "slowed", "nightcore"}
 VERSION_TERMS = STRICT_VERSION_TERMS | {
@@ -513,6 +515,91 @@ def log_unaccepted_match(song, selection):
         )
 
 
+def match_failure_status(selection):
+    if not selection.decisions:
+        return "no_candidates"
+    if all(decision.hard_reject_reasons for decision in selection.decisions):
+        return "hard_rejected"
+    return "low_confidence"
+
+
+def decision_review_dict(decision):
+    candidate = decision.candidate
+    return {
+        "score": decision.score,
+        "accepted": decision.accepted,
+        "review": decision.review,
+        "reasons": decision.reasons,
+        "hard_reject_reasons": decision.hard_reject_reasons,
+        "candidate": {
+            "video_id": candidate.video_id,
+            "title": candidate.title,
+            "artists": candidate.artists,
+            "album": candidate.album,
+            "duration_seconds": candidate.duration_seconds,
+            "explicit": candidate.explicit,
+            "result_type": candidate.result_type,
+            "video_type": candidate.video_type,
+            "source_query": candidate.source_query,
+            "source_filter": candidate.source_filter,
+        },
+    }
+
+
+def review_queries(decisions):
+    queries = []
+    seen = set()
+    for decision in decisions:
+        candidate = decision.candidate
+        key = (candidate.source_query, candidate.source_filter)
+        if key in seen:
+            continue
+        seen.add(key)
+        queries.append(
+            {
+                "query": candidate.source_query,
+                "source_filter": candidate.source_filter,
+            }
+        )
+    return queries
+
+
+def review_entry_for_selection(song, selection, status):
+    return {
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "status": status,
+        "spotify": {
+            "spotify_id": song.get("spotify_id"),
+            "name": song.get("name"),
+            "artist": song.get("artist"),
+            "album": song.get("album"),
+            "duration_ms": song.get("duration_ms"),
+            "isrc": song.get("isrc"),
+            "explicit": song.get("explicit", False),
+            "track_url": song.get("track_url"),
+        },
+        "queries": review_queries(selection.decisions),
+        "top_candidates": [
+            decision_review_dict(decision)
+            for decision in selection.decisions[:5]
+        ],
+    }
+
+
+def append_review_entry(output_dir, entry):
+    os.makedirs(output_dir, exist_ok=True)
+    review_path = path.join(output_dir, REVIEW_FILENAME)
+    with open(review_path, "a", encoding="utf-8") as review_file:
+        review_file.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+def write_match_review(output_dir, song, selection):
+    status = match_failure_status(selection)
+    entry = review_entry_for_selection(song, selection, status)
+    append_review_entry(output_dir, entry)
+    return entry
+
+
 def convert_webm_to_mp3(webm_path, mp3_path):
     """
     Convert a WebM file to MP3 using ffmpeg.
@@ -619,6 +706,7 @@ def dump_json(songs):
                     selection = select_youtube_candidate(song, ym)
                     if selection.accepted is None:
                         log_unaccepted_match(song, selection)
+                        write_match_review(os.getcwd(), song, selection)
                         print(
                             f"Failed to download {song.get('name')}, make sure yt_dlp is up to date"
                         )
@@ -795,6 +883,7 @@ def find_and_download_songs(kwargs):
                 selection = select_youtube_candidate(song, ym)
                 if selection.accepted is None:
                     log_unaccepted_match(song, selection)
+                    write_match_review(save_path, song, selection)
                     print(f"Failed to download {name}, make sure yt_dlp is up to date")
                     continue
                 video_id = selection.accepted.candidate.video_id

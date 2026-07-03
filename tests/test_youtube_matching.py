@@ -1,9 +1,11 @@
+import json
 from pathlib import Path
 
 from spotify_dl import youtube as yt
 from spotify_dl.youtube import (
     MATCH_ACCEPT_SCORE,
     MATCH_REVIEW_SCORE,
+    REVIEW_FILENAME,
     YoutubeCandidate,
     build_youtube_search_queries,
     best_candidate_match,
@@ -18,6 +20,22 @@ from spotify_dl.youtube import (
     spotify_track_terms,
     ytmusic_result_to_candidate,
 )
+
+
+def read_review_entries(output_dir):
+    review_path = Path(output_dir) / REVIEW_FILENAME
+    return [
+        json.loads(line)
+        for line in review_path.read_text(encoding="utf-8").splitlines()
+    ]
+
+
+def test_append_review_entry_creates_output_directory(tmp_path):
+    output_dir = tmp_path / "missing"
+
+    yt.append_review_entry(output_dir, {"status": "no_candidates"})
+
+    assert read_review_entries(output_dir) == [{"status": "no_candidates"}]
 
 
 def test_ytmusic_song_result_to_candidate_preserves_metadata():
@@ -646,6 +664,7 @@ def test_find_and_download_songs_uses_selected_video_id(monkeypatch, tmp_path):
     assert FakeYoutubeDL.instances[0].downloaded == [
         ["https://music.youtube.com/watch?v=accepted"]
     ]
+    assert not (tmp_path / REVIEW_FILENAME).exists()
 
 
 def test_find_and_download_songs_skips_rejected_match(monkeypatch, tmp_path, capsys):
@@ -669,10 +688,59 @@ def test_find_and_download_songs_skips_rejected_match(monkeypatch, tmp_path, cap
     output = capsys.readouterr().out
     assert "Failed to download Deja Vu, make sure yt_dlp is up to date" in output
     assert FakeYoutubeDL.instances == []
+    entries = read_review_entries(tmp_path)
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["status"] == "hard_rejected"
+    assert entry["timestamp"].endswith("Z")
+    assert entry["spotify"] == {
+        "spotify_id": None,
+        "name": "Deja Vu",
+        "artist": "Beyonce, JAY-Z",
+        "album": "B'Day",
+        "duration_ms": 235000,
+        "isrc": None,
+        "explicit": False,
+        "track_url": None,
+    }
+    assert entry["queries"] == [
+        {"query": "Beyonce, JAY-Z - Deja Vu", "source_filter": "songs"}
+    ]
+    assert entry["top_candidates"][0]["hard_reject_reasons"] == ["artist mismatch"]
+    assert entry["top_candidates"][0]["candidate"]["video_id"] == "yt123"
 
 
-def test_dump_json_uses_selector_and_skips_without_accepted_match(monkeypatch, capsys):
+def test_find_and_download_songs_writes_low_confidence_review(monkeypatch, tmp_path, capsys):
     FakeYoutubeDL.instances = []
+    song = spotify_song(track_url=None, num=1, tempo=None)
+    reference_file = write_reference_file(tmp_path, song)
+    fake_ym = FakeYTMusic(
+        {
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [
+                youtube_result(album=None, duration_seconds=None, videoType=None, explicit=None)
+            ],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+            ("Beyonce, JAY-Z - Deja Vu", "videos"): [],
+        }
+    )
+    monkeypatch.setattr(yt.ytmusicapi, "YTMusic", lambda: fake_ym)
+    monkeypatch.setattr(yt.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+
+    yt.find_and_download_songs(download_kwargs(tmp_path, song, reference_file))
+
+    output = capsys.readouterr().out
+    assert "Failed to download Deja Vu, make sure yt_dlp is up to date" in output
+    assert FakeYoutubeDL.instances == []
+    entries = read_review_entries(tmp_path)
+    assert entries[0]["status"] == "low_confidence"
+    assert entries[0]["top_candidates"][0]["review"] is True
+    assert entries[0]["top_candidates"][0]["reasons"]
+
+
+def test_find_and_download_songs_writes_no_candidates_review(monkeypatch, tmp_path, capsys):
+    FakeYoutubeDL.instances = []
+    song = spotify_song(track_url=None, num=1, tempo=None)
+    reference_file = write_reference_file(tmp_path, song)
     fake_ym = FakeYTMusic(
         {
             ("Beyonce, JAY-Z - Deja Vu", "songs"): [],
@@ -683,14 +751,39 @@ def test_dump_json_uses_selector_and_skips_without_accepted_match(monkeypatch, c
     monkeypatch.setattr(yt.ytmusicapi, "YTMusic", lambda: fake_ym)
     monkeypatch.setattr(yt.yt_dlp, "YoutubeDL", FakeYoutubeDL)
 
+    yt.find_and_download_songs(download_kwargs(tmp_path, song, reference_file))
+
+    output = capsys.readouterr().out
+    assert "Failed to download Deja Vu, make sure yt_dlp is up to date" in output
+    entries = read_review_entries(tmp_path)
+    assert entries[0]["status"] == "no_candidates"
+    assert entries[0]["queries"] == []
+    assert entries[0]["top_candidates"] == []
+
+
+def test_dump_json_uses_selector_and_skips_without_accepted_match(monkeypatch, tmp_path, capsys):
+    FakeYoutubeDL.instances = []
+    fake_ym = FakeYTMusic(
+        {
+            ("Beyonce, JAY-Z - Deja Vu", "songs"): [],
+            ("Beyonce, JAY-Z Deja Vu B'Day", "songs"): [],
+            ("Beyonce, JAY-Z - Deja Vu", "videos"): [],
+        }
+    )
+    monkeypatch.setattr(yt.ytmusicapi, "YTMusic", lambda: fake_ym)
+    monkeypatch.setattr(yt.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.chdir(tmp_path)
+
     yt.dump_json([spotify_song()])
 
     output = capsys.readouterr().out
     assert "Failed to download Deja Vu, make sure yt_dlp is up to date" in output
     assert FakeYoutubeDL.instances[0].extracted == []
+    entries = read_review_entries(tmp_path)
+    assert entries[0]["status"] == "no_candidates"
 
 
-def test_dump_json_uses_selected_video_id(monkeypatch, capsys):
+def test_dump_json_uses_selected_video_id(monkeypatch, tmp_path, capsys):
     FakeYoutubeDL.instances = []
     fake_ym = FakeYTMusic(
         {
@@ -700,6 +793,7 @@ def test_dump_json_uses_selected_video_id(monkeypatch, capsys):
     )
     monkeypatch.setattr(yt.ytmusicapi, "YTMusic", lambda: fake_ym)
     monkeypatch.setattr(yt.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.chdir(tmp_path)
 
     yt.dump_json([spotify_song()])
 
@@ -708,3 +802,4 @@ def test_dump_json_uses_selected_video_id(monkeypatch, capsys):
     assert FakeYoutubeDL.instances[0].extracted == [
         ("https://music.youtube.com/watch?v=accepted", False)
     ]
+    assert not (tmp_path / REVIEW_FILENAME).exists()
