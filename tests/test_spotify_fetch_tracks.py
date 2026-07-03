@@ -1,7 +1,9 @@
 from spotipy.oauth2 import SpotifyClientCredentials
+from spotipy.exceptions import SpotifyException
 from spotify_dl.spotify import fetch_tracks
 import spotipy
 import base64
+import pytest
 
 
 def spotify_auth():
@@ -15,12 +17,35 @@ def spotify_auth():
     return client
 
 
+IDENTITY_KEYS = {"duration_ms", "isrc", "explicit"}
+
+
+def assert_song_matches(actual, expected):
+    for key, value in expected.items():
+        assert actual.get(key) == value
+    assert IDENTITY_KEYS.issubset(actual.keys())
+    assert actual["explicit"] in (True, False)
+
+
+def assert_songs_match(actual, expected):
+    assert len(actual) == len(expected)
+    for actual_song, expected_song in zip(actual, expected):
+        assert_song_matches(actual_song, expected_song)
+
+
+def fetch_tracks_or_skip(sp, item_type, item_id):
+    try:
+        return fetch_tracks(sp, item_type, item_id)
+    except SpotifyException as exc:
+        pytest.skip(f"Spotify API unavailable for live fixture: {exc}")
+
+
 def test_spotify_playlist_fetch_one():
     sp = spotify_auth()
     url = "https://open.spotify.com/playlist/1EqaIF6DswCUE0I6gAzQQv?si=9BzJyGNRSGOZ-nsL66WmmA"
     item_type = "playlist"
-    songs = fetch_tracks(sp, item_type, url)
-    assert {
+    songs = fetch_tracks_or_skip(sp, item_type, url)
+    assert_song_matches(songs[0], {
         "album": "Hell Freezes Over (Remaster 2018)",
         "artist": "Eagles",
         "cover": "https://i.scdn.co/image/ab67616d0000b27396d28597a5ae44ab66552183",
@@ -33,15 +58,15 @@ def test_spotify_playlist_fetch_one():
         "playlist_num": 1,
         "spotify_id": "2GpBrAoCwt48fxjgjlzMd4",
         'tempo': None,
-    } == songs[0]
+    })
 
 
 def test_spotify_playlist_fetch_more():
     sp = spotify_auth()
     url = "https://open.spotify.com/playlist/3cEYpjA9oz9GiPac4AsH4n"
     item_type = "playlist"
-    songs = fetch_tracks(sp, item_type, url)
-    assert [
+    songs = fetch_tracks_or_skip(sp, item_type, url)
+    assert_songs_match(songs, [
         {
             "album": "Progressive Psy Trance Picks Vol.8",
             "artist": "Odiseo",
@@ -114,15 +139,15 @@ def test_spotify_playlist_fetch_more():
             "spotify_id": "2E2znCPaS8anQe21GLxcvJ",
             'tempo': None,
         },
-    ] == songs
+    ])
 
 
 def test_spotify_track_fetch_one():
     sp = spotify_auth()
     url = "https://open.spotify.com/track/2GpBrAoCwt48fxjgjlzMd4?si=xzZIHC5hSGuSEAXXkxgKiw"
     item_type = "track"
-    songs = fetch_tracks(sp, item_type, url)
-    assert {
+    songs = fetch_tracks_or_skip(sp, item_type, url)
+    assert_song_matches(songs[0], {
         "album": "Hell Freezes Over (Remaster 2018)",
         "artist": "Eagles",
         "cover": "https://i.scdn.co/image/ab67616d0000b27396d28597a5ae44ab66552183",
@@ -135,15 +160,15 @@ def test_spotify_track_fetch_one():
         "playlist_num": 1,
         "spotify_id": "2GpBrAoCwt48fxjgjlzMd4",
         'tempo': None,
-    } == songs[0]
+    })
 
 
 def test_spotify_album_fetch_one():
     sp = spotify_auth()
     url = "https://open.spotify.com/album/1IVEQdX6Y37za9PMB0afPX?si=Hz8CMaYpTx2O0PeuDglKaA"
     item_type = "album"
-    songs = fetch_tracks(sp, item_type, url)
-    assert {
+    songs = fetch_tracks_or_skip(sp, item_type, url)
+    assert_song_matches(songs[0], {
         "album": "Simple Song",
         "artist": "The Shins, James Mercer",
         "cover": "https://i.scdn.co/image/ab67616d0000b2737f6f8d24f3bba324727d6021",
@@ -156,15 +181,15 @@ def test_spotify_album_fetch_one():
         "playlist_num": 1,
         "spotify_id": "5EoKQDGE2zxrTfRFZF52u5",
         'tempo': None,
-    } == songs[0]
+    })
 
 
 def test_spotify_album_fetch_more():
     sp = spotify_auth()
     url = "https://open.spotify.com/album/2RKEso6nin3nhRyAd36Omv?si=KEBaFQxYR9-nRJLarH2QNQ"
     item_type = "album"
-    songs = fetch_tracks(sp, item_type, url)
-    assert [
+    songs = fetch_tracks_or_skip(sp, item_type, url)
+    assert_songs_match(songs, [
         {
             "album": "Queen II (Deluxe Remastered Version)",
             "artist": "Queen",
@@ -389,7 +414,7 @@ def test_spotify_album_fetch_more():
             "spotify_id": "4G4Sf18XkFvNTV5vAxiQyd",
             'tempo': None,
         },
-    ] == songs
+    ])
     assert (len(songs)) == 16
 
 
@@ -397,8 +422,8 @@ def test_spotify_playlist_fetch_local_file():
     sp = spotify_auth()
     url = "https://open.spotify.com/playlist/1TWZ36xJ8qkvSeAQQUvU5b?si=ad56b6bb085b4ab9"
     item_type = "playlist"
-    songs = fetch_tracks(sp, item_type, url)
-    assert [
+    songs = fetch_tracks_or_skip(sp, item_type, url)
+    assert_songs_match(songs, [
         {
             "album": "Yoshi's Island",
             "artist": "Koji Kondo",
@@ -413,4 +438,162 @@ def test_spotify_playlist_fetch_local_file():
             "spotify_id": None,
             "tempo": None, 
         }
-    ] == songs
+    ])
+
+
+def fake_album():
+    return {
+        "name": "Fake Album",
+        "release_date": "2024-01-01",
+        "total_tracks": 1,
+        "images": [{"url": "http://img/album.jpg"}],
+    }
+
+
+def fake_track(**overrides):
+    track = {
+        "id": "spotify-track-id",
+        "name": "Fake Song",
+        "artists": [{"name": "Fake Artist"}],
+        "album": fake_album(),
+        "track_number": 1,
+        "duration_ms": 123456,
+        "external_ids": {"isrc": "USFAKE123456"},
+        "explicit": True,
+    }
+    track.update(overrides)
+    return track
+
+
+class FakePlaylistSpotify:
+    def playlist_items(self, playlist_id, fields, additional_types, offset):
+        self.playlist_args = {
+            "playlist_id": playlist_id,
+            "fields": fields,
+            "additional_types": additional_types,
+            "offset": offset,
+        }
+        return {"total": 1, "items": [{"track": fake_track()}]}
+
+
+def test_playlist_fetch_includes_identity_metadata():
+    sp = FakePlaylistSpotify()
+
+    songs = fetch_tracks(sp, "playlist", "playlist-id")
+
+    assert songs[0]["duration_ms"] == 123456
+    assert songs[0]["isrc"] == "USFAKE123456"
+    assert songs[0]["explicit"] is True
+    assert "items.track.duration_ms" in sp.playlist_args["fields"]
+    assert "items.track.external_ids" in sp.playlist_args["fields"]
+    assert "items.track.explicit" in sp.playlist_args["fields"]
+
+
+class FakeTrackSpotify:
+    def track(self, track_id):
+        self.track_id = track_id
+        return fake_track()
+
+
+def test_track_fetch_includes_identity_metadata():
+    sp = FakeTrackSpotify()
+
+    songs = fetch_tracks(sp, "track", "spotify-track-id")
+
+    assert songs[0]["duration_ms"] == 123456
+    assert songs[0]["isrc"] == "USFAKE123456"
+    assert songs[0]["explicit"] is True
+
+
+class FakeTrackMissingExternalIdsSpotify:
+    def track(self, track_id):
+        return fake_track(external_ids=None, explicit=None)
+
+
+def test_missing_external_ids_returns_no_isrc_and_boolean_explicit():
+    sp = FakeTrackMissingExternalIdsSpotify()
+
+    songs = fetch_tracks(sp, "track", "spotify-track-id")
+
+    assert songs[0]["duration_ms"] == 123456
+    assert songs[0]["isrc"] is None
+    assert songs[0]["explicit"] is False
+
+
+class FakeAlbumSpotify:
+    def __init__(self):
+        self.tracks_calls = []
+
+    def album(self, album_id):
+        return fake_album()
+
+    def album_tracks(self, album_id, offset):
+        return {
+            "total": 1,
+            "items": [
+                {
+                    "id": "album-track-id",
+                    "name": "Album Song",
+                    "artists": [{"name": "Album Artist"}],
+                    "track_number": 1,
+                }
+            ],
+        }
+
+    def tracks(self, tracks):
+        self.tracks_calls.append(tracks)
+        return {
+            "tracks": [
+                fake_track(
+                    id="album-track-id",
+                    name="Album Song",
+                    artists=[{"name": "Album Artist"}],
+                    duration_ms=234567,
+                    external_ids={"isrc": "USALBUM12345"},
+                    explicit=False,
+                )
+            ]
+        }
+
+
+def test_album_fetch_hydrates_identity_metadata_by_page():
+    sp = FakeAlbumSpotify()
+
+    songs = fetch_tracks(sp, "album", "album-id")
+
+    assert sp.tracks_calls == [["album-track-id"]]
+    assert songs[0]["duration_ms"] == 234567
+    assert songs[0]["isrc"] == "USALBUM12345"
+    assert songs[0]["explicit"] is False
+
+
+class FakeAlbumLocalTrackSpotify:
+    def album(self, album_id):
+        return fake_album()
+
+    def album_tracks(self, album_id, offset):
+        return {
+            "total": 1,
+            "items": [
+                {
+                    "id": None,
+                    "name": "Local Album Song",
+                    "artists": [{"name": "Local Artist"}],
+                    "track_number": 0,
+                }
+            ],
+        }
+
+    def tracks(self, tracks):
+        raise AssertionError("tracks() should not be called for missing Spotify IDs")
+
+
+def test_album_fetch_skips_hydration_for_missing_spotify_id():
+    sp = FakeAlbumLocalTrackSpotify()
+
+    songs = fetch_tracks(sp, "album", "album-id")
+
+    assert songs[0]["spotify_id"] is None
+    assert songs[0]["duration_ms"] is None
+    assert songs[0]["isrc"] is None
+    assert songs[0]["explicit"] is False

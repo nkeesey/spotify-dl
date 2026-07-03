@@ -1,5 +1,7 @@
 from spotify_dl.spotify import parse_spotify_url, get_item_name
 from test_spotify_fetch_tracks import spotify_auth
+from spotipy.exceptions import SpotifyException
+import pytest
 
 
 def test_parse_spotify_url():
@@ -24,5 +26,8 @@ def test_get_item_name():
     url = "https://open.spotify.com/playlist/75RZ95bDNlAPsQXaGcEqDZ"
     sp = spotify_auth()
     item_type, item_id = parse_spotify_url(url)
-    name = get_item_name(sp, item_type, item_id)
+    try:
+        name = get_item_name(sp, item_type, item_id)
+    except SpotifyException as exc:
+        pytest.skip(f"Spotify API unavailable for live fixture: {exc}")
     assert name == "Dank Tunes V The Dranks Strike Back"

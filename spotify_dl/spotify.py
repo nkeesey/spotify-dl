@@ -4,6 +4,41 @@ from spotify_dl.utils import sanitize
 from rich.progress import Progress
 
 
+def track_identity_fields(track_info):
+    """Return stable Spotify identity fields used for downstream matching."""
+    if not track_info:
+        return {"duration_ms": None, "isrc": None, "explicit": False}
+
+    external_ids = track_info.get("external_ids") or {}
+    return {
+        "duration_ms": track_info.get("duration_ms"),
+        "isrc": external_ids.get("isrc"),
+        "explicit": bool(track_info.get("explicit", False)),
+    }
+
+
+def fetch_track_identity_by_id(sp, track_items):
+    """Batch-fetch full track identity data for album track pages when needed."""
+    track_ids = [track.get("id") for track in track_items if track.get("id")]
+    if not track_ids:
+        return {}
+
+    needs_hydration = any(
+        "external_ids" not in track or "duration_ms" not in track or "explicit" not in track
+        for track in track_items
+        if track.get("id")
+    )
+    if not needs_hydration:
+        return {}
+
+    full_tracks = sp.tracks(tracks=track_ids).get("tracks", [])
+    return {
+        track["id"]: track_identity_fields(track)
+        for track in full_tracks
+        if track and track.get("id")
+    }
+
+
 def fetch_tracks(sp, item_type, item_id):
     """
     Fetches tracks from the provided item_id.
@@ -25,7 +60,8 @@ def fetch_tracks(sp, item_type, item_id):
                     fields="items.track.name,items.track.artists(name, uri),"
                     "items.track.album(name, release_date, total_tracks, images),"
                     "items.track.track_number,total, next,offset,"
-                    "items.track.id",
+                    "items.track.id,items.track.duration_ms,"
+                    "items.track.external_ids,items.track.explicit",
                     additional_types=["track"],
                     offset=offset,
                 )
@@ -76,6 +112,7 @@ def fetch_tracks(sp, item_type, item_id):
                             "spotify_id": spotify_id,
                             "track_url": None,
                             "tempo": tempo,
+                            **track_identity_fields(track_info),
                         }
                     )
                     offset += 1
@@ -116,6 +153,7 @@ def fetch_tracks(sp, item_type, item_id):
                 else:
                     cover = None
                 genre = ""
+                hydrated_identity = fetch_track_identity_by_id(sp, items["items"])
                 for item in items["items"]:
                     track_name = item.get("name")
                     track_artist = ", ".join(
@@ -124,6 +162,11 @@ def fetch_tracks(sp, item_type, item_id):
                     track_num = item["track_number"]
                     spotify_id = item.get("id")
                     tempo = None
+                    identity_fields = (
+                        hydrated_identity.get(spotify_id)
+                        if spotify_id
+                        else None
+                    ) or track_identity_fields(item)
                     songs_list.append(
                         {
                             "name": track_name,
@@ -138,6 +181,7 @@ def fetch_tracks(sp, item_type, item_id):
                             "genre": genre,
                             "spotify_id": spotify_id,
                             "tempo": tempo,
+                            **identity_fields,
                         }
                     )
                     offset += 1
@@ -186,6 +230,7 @@ def fetch_tracks(sp, item_type, item_id):
                 "track_url": None,
                 "spotify_id": spotify_id,
                 "tempo": tempo,
+                **track_identity_fields(items),
             }
         )
 
