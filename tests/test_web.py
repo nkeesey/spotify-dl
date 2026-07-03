@@ -4,6 +4,9 @@ No network, no real downloads: subprocess, crontab, and the Spotify client are
 all mocked. Run with `pytest tests/test_web.py`.
 """
 
+import json
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from fastapi.testclient import TestClient
 from spotipy.exceptions import SpotifyException
@@ -176,6 +179,127 @@ def test_progress_dedupes_and_counts_unnamed():
     assert p["done"] == 2
     assert p["failed"] == 3                       # 5 - 2; only one named (deduped)
     assert p["failed_tracks"] == ["Same Song"]
+
+
+def review_entry(status, name="Deja Vu", artist="Beyonce", timestamp=None, **overrides):
+    entry = {
+        "timestamp": timestamp
+        or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "status": status,
+        "spotify": {
+            "spotify_id": "spotify-track-id",
+            "name": name,
+            "artist": artist,
+            "album": "B'Day",
+        },
+        "queries": [],
+        "top_candidates": [
+            {
+                "score": 72,
+                "accepted": False,
+                "review": True,
+                "reasons": ["exact title match +35"],
+                "hard_reject_reasons": [],
+                "candidate": {
+                    "video_id": "yt123",
+                    "title": "Deja Vu",
+                    "artists": ["Beyonce"],
+                },
+            }
+        ],
+    }
+    entry.update(overrides)
+    return entry
+
+
+def write_review_file(folder, *entries, malformed=False):
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps(entry) for entry in entries]
+    if malformed:
+        lines.append("{not json")
+    (folder / web.REVIEW_FILENAME).write_text("\n".join(lines), encoding="utf-8")
+
+
+def test_load_job_match_reviews_reads_subfolder_and_ignores_old_entries(tmp_path):
+    old = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    started = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    write_review_file(
+        tmp_path / "B'Day",
+        review_entry("low_confidence", timestamp=old),
+        review_entry("low_confidence", timestamp=started),
+        malformed=True,
+    )
+    job = {"output": str(tmp_path), "started_at": started}
+
+    reviews = web.load_job_match_reviews(job)
+
+    assert len(reviews) == 1
+    assert reviews[0]["track"] == "Beyonce - Deja Vu"
+    assert reviews[0]["status"] == "low_confidence"
+    assert "below the download threshold" in reviews[0]["reason"]
+    assert reviews[0]["top_candidate"] == "Beyonce - Deja Vu (yt123)"
+    assert reviews[0]["score"] == 72
+
+
+def test_review_summary_status_reasons_are_user_facing():
+    no_candidates = web.summarize_review_entry(
+        review_entry("no_candidates", top_candidates=[])
+    )
+    hard_rejected = web.summarize_review_entry(
+        review_entry(
+            "hard_rejected",
+            top_candidates=[
+                {
+                    "score": 0,
+                    "hard_reject_reasons": ["artist mismatch"],
+                    "reasons": [],
+                    "candidate": {"title": "Deja Vu", "artists": ["Wrong Artist"]},
+                }
+            ],
+        )
+    )
+    verification_failed = web.summarize_review_entry(
+        review_entry(
+            "verification_failed",
+            verification_failures=[
+                {
+                    "youtube_id": "yt123",
+                    "verification_error": "no matching acoustid recording",
+                }
+            ],
+        )
+    )
+
+    assert no_candidates["reason"] == "No YouTube candidates found."
+    assert hard_rejected["reason"] == "artist mismatch"
+    assert "audio verification" in verification_failed["reason"]
+    assert "no matching acoustid recording" in verification_failed["reason"]
+
+
+def test_jobs_payload_includes_match_reviews(client, tmp_path):
+    started = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    write_review_file(tmp_path / "B'Day", review_entry("hard_rejected", timestamp=started))
+    web.jobs[1] = {
+        "id": 1,
+        "urls": ["https://open.spotify.com/track/abc"],
+        "output": str(tmp_path),
+        "status": "done",
+        "log": ["Total songs: 1", "Failed to download Deja Vu, make sure yt_dlp is up to date"],
+        "meta": [],
+        "started_at": started,
+    }
+
+    job = client.get("/api/jobs").json()[0]
+
+    assert job["progress"]["failed_tracks"] == ["Deja Vu"]
+    assert job["progress"]["match_reviews"][0]["status"] == "hard_rejected"
+
+
+def test_web_ui_renders_match_review_panel():
+    html = (web.STATIC_DIR / "index.html").read_text(encoding="utf-8")
+
+    assert "p.match_reviews" in html
+    assert "top_candidate" in html
 
 
 # ---- browse & library ----

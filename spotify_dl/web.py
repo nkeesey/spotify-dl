@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import webbrowser
+from datetime import datetime, timezone
 from pathlib import Path
 
 import spotipy
@@ -32,6 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DEFAULT_OUTPUT = REPO_ROOT / "downloads"
 PORT = 8765
+REVIEW_FILENAME = ".spotify_dl_review.jsonl"
 
 app = FastAPI(title="spotify-dl")
 
@@ -104,6 +106,7 @@ def start_download(req: DownloadRequest):
         "status": "running",
         "log": [],
         "meta": [],
+        "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
     with jobs_lock:
         jobs[job["id"]] = job
@@ -194,6 +197,7 @@ def retry_job(job_id: int):
             "status": "running",
             "log": [],
             "meta": orig.get("meta", []),
+            "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         }
         jobs[job["id"]] = job
     threading.Thread(target=run_job, args=(job,), daemon=True).start()
@@ -202,18 +206,138 @@ def retry_job(job_id: int):
 
 @app.get("/api/jobs")
 def list_jobs():
-    return [
-        {
+    result = []
+    for j in sorted(jobs.values(), key=lambda j: -j["id"]):
+        progress = parse_progress(j["log"])
+        progress["match_reviews"] = load_job_match_reviews(j)
+        result.append({
             "id": j["id"],
             "urls": j["urls"],
             "output": j["output"],
             "status": j["status"],
             "meta": j.get("meta", []),
-            "progress": parse_progress(j["log"]),
+            "progress": progress,
             "error": summarize_error(j["log"]) if j["status"] == "failed" else None,
-        }
-        for j in sorted(jobs.values(), key=lambda j: -j["id"])
-    ]
+        })
+    return result
+
+
+def parse_review_timestamp(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+
+
+def review_files_for_output(output):
+    root = Path(output).expanduser()
+    if not root.exists():
+        return []
+    files = []
+    direct = root / REVIEW_FILENAME
+    if direct.exists():
+        files.append(direct)
+    try:
+        files.extend(
+            path
+            for path in root.rglob(REVIEW_FILENAME)
+            if path != direct and path.is_file()
+        )
+    except OSError:
+        pass
+    return files
+
+
+def load_review_entries(output, started_at=None):
+    started = parse_review_timestamp(started_at)
+    entries = []
+    for review_file in review_files_for_output(output):
+        try:
+            lines = review_file.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            ts = parse_review_timestamp(entry.get("timestamp"))
+            if started and (ts is None or ts < started):
+                continue
+            entries.append(entry)
+    return entries
+
+
+def candidate_label(candidate):
+    if not candidate:
+        return None
+    title = candidate.get("title") or "unknown title"
+    artists = candidate.get("artists") or []
+    artist = ", ".join(artists) if artists else "unknown artist"
+    video_id = candidate.get("video_id")
+    label = f"{artist} - {title}"
+    if video_id:
+        label += f" ({video_id})"
+    return label
+
+
+def summarize_review_entry(entry):
+    spotify = entry.get("spotify") or {}
+    artist = spotify.get("artist")
+    name = spotify.get("name") or "Unknown track"
+    track = f"{artist} - {name}" if artist else name
+    status = entry.get("status") or "unknown"
+    top = (entry.get("top_candidates") or [{}])[0]
+    candidate = top.get("candidate") or {}
+    hard_reasons = top.get("hard_reject_reasons") or []
+    reasons = top.get("reasons") or []
+    verification_failures = entry.get("verification_failures") or []
+
+    reason_map = {
+        "no_candidates": "No YouTube candidates found.",
+        "low_confidence": "Best match was below the download threshold.",
+        "hard_rejected": "Best candidates failed hard match rules.",
+        "verification_failed": "Downloaded candidates failed audio verification.",
+    }
+    reason = reason_map.get(status, "Track was skipped.")
+    if status == "hard_rejected" and hard_reasons:
+        reason = "; ".join(hard_reasons)
+    elif status == "low_confidence" and reasons:
+        reason = f"{reason} {'; '.join(reasons[:2])}"
+    elif status == "verification_failed" and verification_failures:
+        failure = verification_failures[0]
+        details = failure.get("verification_error") or "; ".join(
+            failure.get("verification_reasons") or []
+        )
+        if details:
+            reason = f"{reason} {details}"
+
+    return {
+        "track": track,
+        "status": status,
+        "reason": reason,
+        "top_candidate": candidate_label(candidate),
+        "score": top.get("score"),
+    }
+
+
+def load_job_match_reviews(job):
+    seen = set()
+    summaries = []
+    for entry in load_review_entries(job.get("output", ""), job.get("started_at")):
+        spotify = entry.get("spotify") or {}
+        key = (
+            spotify.get("spotify_id")
+            or f"{spotify.get('artist', '')}:{spotify.get('name', '')}",
+            entry.get("status"),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        summaries.append(summarize_review_entry(entry))
+    return summaries
 
 
 # ---- link preview ----

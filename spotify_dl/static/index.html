@@ -749,18 +749,26 @@ function renderStatus(el, j) {
   }
 
   const missing = p.failed || 0;
+  const reviews = p.match_reviews || [];
   let line = p.total ? `${p.done} of ${p.total} track${p.total === 1 ? "" : "s"}` : "Done";
-  if (missing > 0) {
-    const named = p.failed_tracks || [];
-    const unmatched = p.unmatched || [];
-    let tail = `${missing} didn't make it`;
+  if (missing > 0 || reviews.length) {
+    const reviewedTracks = new Set(reviews.map((r) => r.track));
+    const named = (p.failed_tracks || []).filter((n) => !reviewedTracks.has(n));
+    const unmatched = (p.unmatched || []).filter((n) => !reviewedTracks.has(n));
+    let tail = missing ? `${missing} didn't make it` : `${reviews.length} skipped`;
     if (unmatched.length) tail += ` · ${unmatched.length} unmatched`;
+    if (reviews.length) tail += ` · ${reviews.length} reviewed`;
     line += ` · <span class="more">${tail}</span>`;
     el.classList.add("clickable");
     fails.innerHTML =
+      reviews.map((r) => {
+        const score = r.score == null ? "" : ` · score ${esc(String(r.score))}`;
+        const top = r.top_candidate ? `<span class="ft-tag">${esc(r.top_candidate)}${score}</span>` : "";
+        return `<div class="ft unmatched">${esc(r.track)}<span class="ft-tag">${esc(r.reason)}</span>${top}</div>`;
+      }).join("") +
       named.map((n) => `<div class="ft">${esc(n)}</div>`).join("") +
       unmatched.map((n) => `<div class="ft unmatched">${esc(n)}<span class="ft-tag">no YouTube match</span></div>`).join("");
-    const known = named.length + unmatched.length;
+    const known = reviews.length + named.length + unmatched.length;
     if (missing > known) {
       fails.innerHTML += `<div class="ft-note">${known ? "+" : ""}${missing - known} more didn't make it.</div>`;
     }

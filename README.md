@@ -11,12 +11,15 @@ Downloads songs from Spotify playlists, albums, or tracks by fetching metadata a
 - **Playlist Lookup by Name**: Reference playlists by name instead of URLs
 - **Cron-friendly**: Designed for automated daily syncs
 - **SoundCloud support**: Pass SoundCloud track or set URLs to `-l` alongside Spotify URLs
+- **Strict YouTube matching**: Uses Spotify duration, ISRC, explicit flag, artist, title, and album metadata to avoid silent wrong-song downloads
+- **Review files and manifest diagnostics**: Skipped matches are inspectable, and sync cache entries record accepted YouTube match details
 
 ## Prerequisites
 
 - Python 3.8+
 - ffmpeg (`brew install ffmpeg` on macOS, `apt install ffmpeg` on Ubuntu)
 - Spotify API credentials from [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard)
+- Optional for audio verification: Chromaprint `fpcalc` and an AcoustID API key
 
 ## Quick Start
 
@@ -54,7 +57,43 @@ spotify_dl -mc 4 -l playlist_url
 
 # With SponsorBlock (skip intros/outros)
 spotify_dl -s y -l playlist_url
+
+# High-trust mode: verify downloaded MP3 audio with AcoustID before saving
+spotify_dl -l playlist_url --verify-audio --acoustid-api-key YOUR_KEY
 ```
+
+## YouTube Matching and Review Files
+
+Spotify-dl now uses stricter YouTube matching before downloading. It searches with stronger Spotify metadata, scores YouTube Music candidates, rejects obvious covers/remixes/live versions/wrong artists, and skips uncertain matches instead of silently saving a likely wrong song.
+
+Skipped matches are written to `.spotify_dl_review.jsonl` in the relevant output folder. Each line includes the Spotify track, the queries used, the top candidates, scores, and reasons such as `no_candidates`, `low_confidence`, `hard_rejected`, or `verification_failed`.
+
+Accepted sync downloads also write `.spotify_dl_match_results.jsonl`, and sync copies accepted match diagnostics into `.spotify_dl_manifest.json` so cache entries can answer which YouTube video was used and why it was accepted.
+
+### Matching controls
+
+| Flag | Sync config key | Description |
+|------|-----------------|-------------|
+| `--match-threshold INT` | `match_threshold` | Minimum score required to download. Default: `80` |
+| `--duration-tolerance SECONDS` | `duration_tolerance` | Allowed Spotify/YouTube duration delta. Default: `10` |
+| `--allow-low-confidence` | `allow_low_confidence` | Allow review-band candidates when no stronger match exists |
+| `--no-match-report` | `write_match_report: false` | Disable `.spotify_dl_review.jsonl` output for skipped matches |
+
+Use these carefully. Lower thresholds and low-confidence downloads may recover more tracks, but they also increase the chance of a wrong song.
+
+### Optional audio verification
+
+`--verify-audio` adds a slower high-trust check after a YouTube candidate is downloaded. It fingerprints the final MP3 with Chromaprint `fpcalc`, checks AcoustID, and only keeps the file if the returned recording metadata matches the Spotify track.
+
+```bash
+export ACOUSTID_API_KEY="your-key"
+spotify_dl -l playlist_url --verify-audio
+
+# If fpcalc is not on PATH
+spotify_dl -l playlist_url --verify-audio --fpcalc-path /path/to/fpcalc
+```
+
+Verification requires MP3 conversion, so it cannot be used with `--skip_mp3`. It is disabled by default and is not required for normal installs.
 
 ## Playlist Sync Mode
 
@@ -75,7 +114,12 @@ Create `sync_config.json`:
 {
   "output_dir": "~/Music/spotify-sync",
   "spotify_user_id": "YOUR_SPOTIFY_USER_ID",
-  "folders_file": "folders.json"
+  "folders_file": "folders.json",
+  "match_threshold": 80,
+  "duration_tolerance": 10,
+  "allow_low_confidence": false,
+  "write_match_report": true,
+  "verify_audio": false
 }
 ```
 
@@ -84,6 +128,13 @@ Create `sync_config.json`:
 | `output_dir` | Where to store downloaded music |
 | `spotify_user_id` | Your Spotify user ID (for playlist lookup by name) |
 | `folders_file` | Optional. Path to folder organization file |
+| `match_threshold` | Optional. Minimum YouTube match score |
+| `duration_tolerance` | Optional. Allowed duration delta in seconds |
+| `allow_low_confidence` | Optional. Download review-band matches |
+| `write_match_report` | Optional. Write skipped-match review JSONL |
+| `verify_audio` | Optional. Verify MP3 audio with AcoustID |
+| `acoustid_api_key` | Optional. AcoustID key for verification |
+| `fpcalc_path` | Optional. Path to Chromaprint `fpcalc` |
 
 ### Running sync
 

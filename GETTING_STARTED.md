@@ -67,6 +67,54 @@ You need Python 3.8+. To download songs as MP3, you will need ffmpeg.
 
         spotify_dl -l spotify_playlist_link -s y
 
+### Why did a track skip?
+
+spotify_dl now uses strict YouTube matching by default. It compares Spotify metadata such as title, artists, album, duration, explicit flag, and ISRC against YouTube Music results. If the best result looks like the wrong artist, cover, remix, live version, bad duration, or an otherwise low-confidence match, the track is skipped instead of silently saving the wrong song.
+
+Skipped matches are written to `.spotify_dl_review.jsonl` in the output folder for that playlist, album, or sync cache. The web UI also shows a short skipped-track reason in the job details panel.
+
+To loosen matching for a one-off run:
+
+```bash
+spotify_dl -l spotify_playlist_link --match-threshold 70
+spotify_dl -l spotify_playlist_link --duration-tolerance 20
+spotify_dl -l spotify_playlist_link --allow-low-confidence
+```
+
+To disable skipped-match report files:
+
+```bash
+spotify_dl -l spotify_playlist_link --no-match-report
+```
+
+For sync mode, use the matching config keys:
+
+```json
+{
+  "match_threshold": 80,
+  "duration_tolerance": 10,
+  "allow_low_confidence": false,
+  "write_match_report": true
+}
+```
+
+### Optional audio verification
+
+For a slower high-trust mode, `--verify-audio` fingerprints the downloaded MP3 with Chromaprint `fpcalc`, checks AcoustID, and only keeps the file if the returned recording metadata matches the Spotify track.
+
+```bash
+export ACOUSTID_API_KEY=your-acoustid-api-key
+spotify_dl -l spotify_playlist_link --verify-audio
+
+# If fpcalc is not on PATH
+spotify_dl -l spotify_playlist_link --verify-audio --fpcalc-path /path/to/fpcalc
+
+# Or pass the key explicitly
+spotify_dl -l spotify_playlist_link --verify-audio --acoustid-api-key your-acoustid-api-key
+```
+
+Audio verification requires MP3 conversion, so do not combine it with `--skip_mp3`. `fpcalc` and AcoustID are optional and are not needed for normal downloads.
+
 ### Use Docker
 
 Build the Docker image from the Dockerfile, run the following command in the spotify_dl root directory: `docker build -t spotify_dl .`
