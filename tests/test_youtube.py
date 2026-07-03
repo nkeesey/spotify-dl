@@ -64,7 +64,7 @@ def test_download_one_false_skip():
     )
     assert music["artist"][0] == "Eagles"
     assert music["album"][0] == "Hell Freezes Over (Remaster 2018)"
-    assert music["genre"][0] == "album rock"
+    assert music["genre"][0] == "classic rock"
     assert tags.getall("APIC")[0] == APIC(
         encoding=3,
         mime="image/jpeg",

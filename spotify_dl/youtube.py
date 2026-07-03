@@ -5,6 +5,9 @@ import shutil
 import multiprocessing
 import subprocess
 import glob as globlib
+from dataclasses import dataclass
+import re
+import unicodedata
 
 import json
 import mutagen
@@ -17,6 +20,159 @@ from mutagen.mp3 import MP3
 from spotify_dl.scaffold import log
 from spotify_dl.utils import sanitize, get_closest_match
 from spotify_dl.constants import DOWNLOAD_LIST
+
+
+@dataclass(frozen=True)
+class YoutubeCandidate:
+    video_id: str | None
+    title: str
+    artists: list[str]
+    album: str | None
+    duration_seconds: int | None
+    explicit: bool | None
+    result_type: str | None
+    video_type: str | None
+    source_query: str
+    source_filter: str | None
+    raw: dict
+
+
+ARTIST_SPLIT_RE = re.compile(
+    r"\s*(?:,|&|/|\bx\b|\bfeat\.?|\bft\.?|\bfeaturing\b|\bwith\b)\s*",
+    re.IGNORECASE,
+)
+
+
+def normalize_text(value):
+    if value is None:
+        return ""
+    ascii_text = (
+        unicodedata.normalize("NFKD", str(value))
+        .encode("ascii", "ignore")
+        .decode("ascii")
+    )
+    normalized = re.sub(r"[^A-Za-z0-9]+", " ", ascii_text.lower())
+    return " ".join(normalized.split())
+
+
+def split_artists(value):
+    if value is None:
+        return []
+
+    if isinstance(value, dict):
+        value = value.get("name")
+
+    if isinstance(value, (list, tuple)):
+        artists = []
+        for item in value:
+            artists.extend(split_artists(item))
+        return artists
+
+    artists = []
+    for artist in ARTIST_SPLIT_RE.split(str(value)):
+        artist = artist.strip()
+        if artist:
+            artists.append(artist)
+    return artists
+
+
+def parse_duration_seconds(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+
+    parts = str(value).strip().split(":")
+    if not all(part.isdigit() for part in parts):
+        return None
+    if len(parts) == 1:
+        return int(parts[0])
+    if len(parts) not in (2, 3):
+        return None
+
+    total = 0
+    for part in parts:
+        total = (total * 60) + int(part)
+    return total
+
+
+def spotify_track_terms(song):
+    duration_ms = song.get("duration_ms")
+    try:
+        duration_seconds = round(duration_ms / 1000) if duration_ms is not None else None
+    except TypeError:
+        duration_seconds = None
+
+    raw_artists = split_artists(song.get("artist"))
+    return {
+        "title": normalize_text(song.get("name")),
+        "artist": normalize_text(song.get("artist")),
+        "artists": [normalize_text(artist) for artist in raw_artists],
+        "album": normalize_text(song.get("album")),
+        "duration_seconds": duration_seconds,
+        "explicit": bool(song.get("explicit", False)),
+        "raw_title": song.get("name"),
+        "raw_artist": song.get("artist"),
+        "raw_artists": raw_artists,
+        "raw_album": song.get("album"),
+    }
+
+
+def ytmusic_result_to_candidate(result, query, source_filter=None):
+    album = result.get("album")
+    if isinstance(album, dict):
+        album = album.get("name")
+
+    duration_seconds = (
+        result.get("duration_seconds")
+        if result.get("duration_seconds") is not None
+        else parse_duration_seconds(result.get("duration"))
+    )
+
+    explicit = result.get("explicit")
+    if explicit is not None:
+        explicit = bool(explicit)
+
+    return YoutubeCandidate(
+        video_id=result.get("videoId"),
+        title=result.get("title") or "",
+        artists=split_artists(result.get("artists")),
+        album=album,
+        duration_seconds=duration_seconds,
+        explicit=explicit,
+        result_type=result.get("resultType"),
+        video_type=result.get("videoType"),
+        source_query=query,
+        source_filter=source_filter,
+        raw=result,
+    )
+
+
+def candidate_source_priority(candidate):
+    source_priority = {"songs": 2, "videos": 1}.get(candidate.source_filter, 0)
+    completeness = sum(
+        [
+            bool(candidate.title),
+            bool(candidate.artists),
+            candidate.duration_seconds is not None,
+            bool(candidate.album),
+        ]
+    )
+    return source_priority, completeness
+
+
+def dedupe_candidates(candidates):
+    deduped = {}
+    for candidate in candidates:
+        if not candidate.video_id:
+            deduped[id(candidate)] = candidate
+            continue
+        current = deduped.get(candidate.video_id)
+        if current is None or candidate_source_priority(candidate) > candidate_source_priority(current):
+            deduped[candidate.video_id] = candidate
+    return list(deduped.values())
 
 
 def convert_webm_to_mp3(webm_path, mp3_path):
