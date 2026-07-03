@@ -37,6 +37,31 @@ class YoutubeCandidate:
     raw: dict
 
 
+@dataclass(frozen=True)
+class MatchDecision:
+    score: int
+    accepted: bool
+    review: bool
+    reasons: list[str]
+    hard_reject_reasons: list[str]
+    candidate: YoutubeCandidate
+
+
+MATCH_ACCEPT_SCORE = 80
+MATCH_REVIEW_SCORE = 65
+MATCH_MAX_DURATION_DELTA_SECONDS = 10
+
+STRICT_VERSION_TERMS = {"cover", "karaoke", "tribute", "sped up", "slowed", "nightcore"}
+VERSION_TERMS = STRICT_VERSION_TERMS | {
+    "live",
+    "remix",
+    "extended",
+    "radio edit",
+    "remaster",
+    "instrumental",
+}
+
+
 ARTIST_SPLIT_RE = re.compile(
     r"\s*(?:,|&|/|\bx\b|\bfeat\.?|\bft\.?|\bfeaturing\b|\bwith\b)\s*",
     re.IGNORECASE,
@@ -173,6 +198,189 @@ def dedupe_candidates(candidates):
         if current is None or candidate_source_priority(candidate) > candidate_source_priority(current):
             deduped[candidate.video_id] = candidate
     return list(deduped.values())
+
+
+def contains_version_terms(text):
+    normalized = normalize_text(text)
+    padded = f" {normalized} "
+    return {
+        term
+        for term in VERSION_TERMS
+        if f" {normalize_text(term)} " in padded
+    }
+
+
+def candidate_has_unexpected_version_terms(song_terms, candidate_terms):
+    return candidate_terms - song_terms
+
+
+def artist_token_set(artist):
+    return {
+        token
+        for token in normalize_text(artist).split()
+        if token not in {"the", "and", "a", "an"}
+    }
+
+
+def artists_overlap(spotify_artists, candidate_artists):
+    for spotify_artist in spotify_artists:
+        spotify_tokens = artist_token_set(spotify_artist)
+        if not spotify_tokens:
+            continue
+        for candidate_artist in candidate_artists:
+            candidate_tokens = artist_token_set(candidate_artist)
+            if normalize_text(spotify_artist) == normalize_text(candidate_artist):
+                return True
+            if spotify_tokens and candidate_tokens and spotify_tokens.intersection(candidate_tokens):
+                return True
+    return False
+
+
+def title_tokens_match(spotify_title, candidate_title):
+    spotify_tokens = set(spotify_title.split())
+    candidate_tokens = set(candidate_title.split())
+    if not spotify_tokens or not candidate_tokens:
+        return False
+    return spotify_tokens.issubset(candidate_tokens) or candidate_tokens.issubset(spotify_tokens)
+
+
+def score_candidate(song, candidate):
+    song_terms = spotify_track_terms(song)
+    candidate_title = normalize_text(candidate.title)
+    candidate_album = normalize_text(candidate.album)
+    candidate_artists = [normalize_text(artist) for artist in candidate.artists]
+    reasons = []
+    hard_reject_reasons = []
+    score = 0
+
+    if not candidate.video_id:
+        hard_reject_reasons.append("missing video id")
+
+    if song_terms["artists"] and candidate_artists and not artists_overlap(song_terms["artists"], candidate_artists):
+        hard_reject_reasons.append("artist mismatch")
+
+    song_version_terms = contains_version_terms(f"{song_terms['title']} {song_terms['album']}")
+    candidate_version_terms = contains_version_terms(f"{candidate_title} {candidate_album}")
+    unexpected_version_terms = candidate_has_unexpected_version_terms(
+        song_version_terms, candidate_version_terms
+    )
+    for term in sorted(unexpected_version_terms):
+        hard_reject_reasons.append(f"unexpected version term: {term}")
+
+    spotify_duration = song_terms["duration_seconds"]
+    candidate_duration = candidate.duration_seconds
+    duration_delta = None
+    compatible_version_terms = bool(song_version_terms.intersection(candidate_version_terms))
+    if spotify_duration is not None and candidate_duration is not None:
+        duration_delta = abs(spotify_duration - candidate_duration)
+        if (
+            duration_delta > MATCH_MAX_DURATION_DELTA_SECONDS
+            and not compatible_version_terms
+        ):
+            hard_reject_reasons.append(
+                f"duration mismatch: {duration_delta}s"
+            )
+        if spotify_duration >= 120 and candidate_duration < 60:
+            hard_reject_reasons.append("candidate duration under 60s")
+        if candidate_duration > 720 and duration_delta > MATCH_MAX_DURATION_DELTA_SECONDS:
+            hard_reject_reasons.append("candidate duration over 720s")
+    elif candidate_duration is not None and candidate_duration > 720:
+        hard_reject_reasons.append("candidate duration over 720s")
+
+    if hard_reject_reasons:
+        return MatchDecision(
+            score=0,
+            accepted=False,
+            review=False,
+            reasons=reasons,
+            hard_reject_reasons=hard_reject_reasons,
+            candidate=candidate,
+        )
+
+    if song_terms["title"] and candidate_title == song_terms["title"]:
+        score += 35
+        reasons.append("exact title match +35")
+    elif title_tokens_match(song_terms["title"], candidate_title):
+        score += 25
+        reasons.append("title token containment +25")
+
+    if song_terms["artists"] and candidate_artists:
+        if artists_overlap(song_terms["artists"][:1], candidate_artists[:1]):
+            score += 25
+            reasons.append("primary artist match +25")
+        if (
+            artists_overlap(song_terms["artists"][1:], candidate_artists)
+            or artists_overlap(song_terms["artists"], candidate_artists[1:])
+        ):
+            score += 10
+            reasons.append("artist overlap +10")
+    elif not candidate_artists:
+        score -= 10
+        reasons.append("missing artists -10")
+
+    if song_terms["album"] and candidate_album and song_terms["album"] == candidate_album:
+        score += 8
+        reasons.append("album match +8")
+
+    if duration_delta is not None:
+        if duration_delta <= 2:
+            score += 15
+            reasons.append("duration within 2s +15")
+        elif duration_delta <= 5:
+            score += 10
+            reasons.append("duration within 5s +10")
+        elif duration_delta <= MATCH_MAX_DURATION_DELTA_SECONDS:
+            score += 5
+            reasons.append("duration within 10s +5")
+    elif spotify_duration is not None:
+        score -= 5
+        reasons.append("missing candidate duration -5")
+
+    if candidate.result_type == "song":
+        score += 12
+        reasons.append("YouTube Music song result +12")
+
+    if candidate.video_type:
+        score += 5
+        reasons.append("video type present +5")
+
+    if candidate.explicit is not None and candidate.explicit != song_terms["explicit"]:
+        score -= 10
+        reasons.append("explicit mismatch -10")
+
+    if candidate.source_filter == "videos":
+        score -= 8
+        reasons.append("generic videos source -8")
+
+    accepted = score >= MATCH_ACCEPT_SCORE
+    review = MATCH_REVIEW_SCORE <= score < MATCH_ACCEPT_SCORE
+    return MatchDecision(
+        score=score,
+        accepted=accepted,
+        review=review,
+        reasons=reasons,
+        hard_reject_reasons=[],
+        candidate=candidate,
+    )
+
+
+def score_candidates(song, candidates):
+    decisions = [score_candidate(song, candidate) for candidate in candidates]
+    return sorted(
+        decisions,
+        key=lambda decision: (
+            not decision.hard_reject_reasons,
+            decision.score,
+        ),
+        reverse=True,
+    )
+
+
+def best_candidate_match(song, candidates):
+    for decision in score_candidates(song, candidates):
+        if decision.accepted:
+            return decision
+    return None
 
 
 def convert_webm_to_mp3(webm_path, mp3_path):
